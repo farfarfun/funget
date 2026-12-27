@@ -146,6 +146,12 @@ funget download --auto --resume --sha256 "$EXPECTED_SHA256" -o data.bin "$URL"
 funget download --auto --progress=plain -o data.bin "$URL" 2>transfer.log
 ```
 
+用 `--github OWNER/REPO` 从公开仓库的最新正式版按附件名下载。`{tag}` 代表完整标签，`{version}` 去掉前导 v 或 V。默认使用 GitHub 附件的 SHA-256 摘要，缺失时停止。也可以用 `--sha256 HEX` 指定可信摘要，优先使用该值。
+
+```bash
+funget download --github farfarfun/funclash 'FunClash-{version}-harmony-panel-signed.hap' -o app.hap
+```
+
 下载和上传均支持 `--progress=plain`，传输期间每 5 秒向标准错误写一行，结束时再写一次。
 总大小未知时显示已传字节数、速度和耗时。单线程续传时，如果 Ctrl+C 时本地文件比最近一次
 保存的断点稍长，重跑同一命令会从已确认的位置继续，并重新获取断点之后的字节。

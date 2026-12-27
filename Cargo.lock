@@ -443,12 +443,13 @@ dependencies = [
 
 [[package]]
 name = "funget"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "clap",
  "env_logger",
  "funget-core",
  "log",
+ "reqwest",
  "ring",
  "serde_json",
 ]
@@ -474,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "funget-py"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "funget-core",
  "pyo3",

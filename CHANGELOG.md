@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.0（funget-core 0.3.0）
+
+- CLI 新增 `download --github OWNER/REPO`，按附件名下载最新正式版，支持 `{tag}` 和 `{version}`。自动校验 GitHub 附件的 SHA-256，缺少摘要时需通过 `--sha256` 指定。
+
 ## 1.4.0（funget-core 0.3.0）
 
 - Rust 调用方若逐字段构造 `DownloadOptions` 或 `UploadOptions`，升级时需补上 `plain_progress: false`。使用 `..Default::default()` 的调用方自动获得默认值。

@@ -6,6 +6,8 @@
 //! 单元测试要能 `use` 到它 —— bin-only 的 crate 测起来只能靠 `assert_cmd` 之类
 //! 真的去 fork 进程。
 
+mod github;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -168,7 +170,12 @@ pub struct InfoArgs {
 
 #[derive(Args, Debug)]
 pub struct DownloadArgs {
+    /// URL or, with --github, asset name (supports {version} and {tag}).
     pub url: String,
+
+    /// Download an asset from the latest GitHub release and verify its SHA-256 digest.
+    #[arg(long, value_name = "OWNER/REPO")]
+    pub github: Option<String>,
 
     /// Output path. Defaults to the basename of the URL.
     #[arg(short = 'o', long)]
@@ -340,9 +347,7 @@ fn file_sha256(path: &str) -> std::io::Result<String> {
         .collect())
 }
 
-fn download(args: DownloadArgs) -> i32 {
-    let destination = args.output.unwrap_or_else(|| default_filename(&args.url));
-
+fn download(mut args: DownloadArgs) -> i32 {
     let options = DownloadOptions {
         overwrite: args.overwrite,
         worker_num: args.worker,
@@ -355,6 +360,19 @@ fn download(args: DownloadArgs) -> i32 {
         ..DownloadOptions::default()
     };
 
+    if let Some(repo) = &args.github {
+        match github::latest(repo, &args.url, &options.http, args.sha256.as_deref()) {
+            Ok((url, digest)) => {
+                args.url = url;
+                args.sha256 = Some(digest);
+            }
+            Err(error) => {
+                log::error!("GitHub release download failed: {error}");
+                return 1;
+            }
+        }
+    }
+    let destination = args.output.unwrap_or_else(|| default_filename(&args.url));
     let multi = if args.auto { None } else { Some(!args.single) };
     if funget_core::download_auto(&args.url, &destination, multi, &options) {
         if let Some(expected) = args.sha256 {

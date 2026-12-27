@@ -32,6 +32,7 @@ funget info --json https://example.com/file.bin
 | `--single` | 关 | 强制单线程 |
 | `--overwrite` | 关 | 文件已完整也重新下载 |
 | `--resume` | 关 | 断点续传 |
+| `--github OWNER/REPO` | 关 | 按附件名下载最新正式版，支持 `{tag}`、去掉 v 的 `{version}`，自动校验 GitHub SHA-256，可用 `--sha256` 指定摘要 |
 | `--sha256 HEX` | 关 | 校验下载结果，包括已存在的同大小文件 |
 | `--progress=plain` | 终端进度条 | 每 5 秒和传输结束时向 stderr 写一行进度，上传同样支持 |
 
