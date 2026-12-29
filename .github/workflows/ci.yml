@@ -20,6 +20,7 @@ jobs:
     # 不同镜像，差分测试这种依赖系统 Python / glibc 的 job 最容易被坑。
     # 确认 26 上一切正常后再统一改过去。
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -33,11 +34,29 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --locked
 
+  # 覆盖 Windows / macOS 专属文件 I/O（write_at、open_target 截断等）。
+  # 这里不加 --workspace：funget-py 开着 pyo3/extension-module，在 Windows/macOS 上
+  # 裸跑 cargo test 会缺 Python 符号，它由 release.yml 的 maturin + 冒烟测试覆盖。
+  rust-platform:
+    name: rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p funget-core -p funget
+
   differential:
     # 关键安全网：没有保留纯 Python 回退，行为漂移就是下游的线上问题。
     # 新 wheel 和改造前的纯 Python 版跑同一套场景，比对返回值 / 产物 sha256 /
     # 是否建文件。基线取哪个版本见下面那段注释。
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
