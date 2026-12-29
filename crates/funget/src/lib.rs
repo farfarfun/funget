@@ -69,7 +69,7 @@ pub struct HttpArgs {
     // 刻意不写 default_value_t:download 的默认超时是 30 秒、upload 是 60 秒,
     // 在共享结构体里写死一个值会把 upload 的 60 悄悄改掉。各子命令自己 unwrap_or。
     /// Connect and read timeout in seconds.
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", value_parser = parse_timeout)]
     pub timeout: Option<u64>,
 
     /// Proxy to use, e.g. http://host:3128 or socks5://host:1080.
@@ -127,20 +127,23 @@ impl HttpArgs {
     }
 }
 
-/// `-H "Name: value"`。按**第一个**冒号切分,值两侧的空格去掉。
+/// `-H "Name: value"`。按**第一个**冒号切分,值两侧的空格去掉,并校验合法 HTTP 头名与值。
 ///
-/// 返回 `Result` 让 clap 自己报错:格式错于是成为**用法错误、退出码 2**,而不是
-/// 跑起来之后才失败。curl 对畸形的 `-H` 是静默忽略的,这里刻意更严 —— 一个拼错的
-/// 请求头被悄悄丢掉,排查成本远高于当场报错。
+/// 错误文本不回显原始值:调用方传进来的往往是 `Authorization` / `Cookie` 等凭据。
 fn parse_header(raw: &str) -> std::result::Result<(String, String), String> {
     let (name, value) = raw
         .split_once(':')
-        .ok_or_else(|| format!("expected \"Name: value\", got {raw:?}"))?;
+        .ok_or_else(|| "expected \"Name: value\"".to_string())?;
     let name = name.trim();
     if name.is_empty() {
-        return Err(format!("header name is empty in {raw:?}"));
+        return Err("header name is empty".to_string());
     }
-    Ok((name.to_string(), value.trim().to_string()))
+    let value = value.trim();
+    reqwest::header::HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| "invalid header name".to_string())?;
+    reqwest::header::HeaderValue::from_str(value)
+        .map_err(|_| "invalid header value".to_string())?;
+    Ok((name.to_string(), value.to_string()))
 }
 
 /// `-u user:password`。同样按第一个冒号切分,所以 `-u user:` 是**空密码**
@@ -149,11 +152,61 @@ fn parse_header(raw: &str) -> std::result::Result<(String, String), String> {
 fn parse_user(raw: &str) -> std::result::Result<Auth, String> {
     let (username, password) = raw
         .split_once(':')
-        .ok_or_else(|| format!("expected \"user:password\", got {raw:?}"))?;
+        .ok_or_else(|| "expected \"user:password\"".to_string())?;
     Ok(Auth {
         username: username.to_string(),
         password: password.to_string(),
     })
+}
+
+fn parse_timeout(raw: &str) -> std::result::Result<u64, String> {
+    let value: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid timeout {raw:?}"))?;
+    if value == 0 || value > i64::MAX as u64 {
+        return Err("timeout must be a positive integer".to_string());
+    }
+    Ok(value)
+}
+
+fn parse_positive_usize(raw: &str) -> std::result::Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid positive integer {raw:?}"))?;
+    if value == 0 {
+        return Err("value must be at least 1".to_string());
+    }
+    Ok(value)
+}
+
+fn parse_positive_u64(raw: &str) -> std::result::Result<u64, String> {
+    let value: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid positive integer {raw:?}"))?;
+    if value == 0 {
+        return Err("value must be at least 1".to_string());
+    }
+    Ok(value)
+}
+
+fn parse_positive_i64(raw: &str) -> std::result::Result<i64, String> {
+    let value: i64 = raw
+        .parse()
+        .map_err(|_| format!("invalid positive integer {raw:?}"))?;
+    if value <= 0 {
+        return Err("value must be at least 1".to_string());
+    }
+    Ok(value)
+}
+
+fn parse_non_negative_i64(raw: &str) -> std::result::Result<i64, String> {
+    let value: i64 = raw
+        .parse()
+        .map_err(|_| format!("invalid non-negative integer {raw:?}"))?;
+    if value < 0 {
+        return Err("value must be 0 or greater".to_string());
+    }
+    Ok(value)
 }
 
 #[derive(Args, Debug)]
@@ -174,7 +227,7 @@ pub struct DownloadArgs {
     pub url: String,
 
     /// Download an asset from the latest GitHub release and verify its SHA-256 digest.
-    #[arg(long, value_name = "OWNER/REPO")]
+    #[arg(long, value_name = "OWNER/REPO", value_parser = github::parse_repo)]
     pub github: Option<String>,
 
     /// Output path. Defaults to the basename of the URL.
@@ -183,11 +236,11 @@ pub struct DownloadArgs {
 
     // 默认 10 —— 注意这是 **CLI** 的默认值,库函数 `multi_thread_download` 默认是 5。
     /// Number of concurrent workers.
-    #[arg(short = 'w', long, default_value_t = 10)]
+    #[arg(short = 'w', long, default_value_t = 10, value_parser = parse_positive_usize)]
     pub worker: usize,
 
     /// Block size in MiB.
-    #[arg(short = 'b', long, default_value_t = 100)]
+    #[arg(short = 'b', long, default_value_t = 100, value_parser = parse_positive_u64)]
     pub block_size: u64,
 
     /// Retries per request.
@@ -263,11 +316,11 @@ pub struct UploadArgs {
     pub method: UploadMethod,
 
     /// Read/stream chunk size in bytes.
-    #[arg(short = 'c', long, default_value_t = 256 * 1024)]
+    #[arg(short = 'c', long, default_value_t = 256 * 1024, value_parser = parse_positive_i64)]
     pub chunk_size: i64,
 
     /// Retries before giving up.
-    #[arg(short = 'r', long, default_value_t = 3)]
+    #[arg(short = 'r', long, default_value_t = 3, value_parser = parse_non_negative_i64)]
     pub max_retries: i64,
 
     /// Progress output: auto for terminals, plain for periodic log lines.
@@ -282,6 +335,25 @@ pub struct UploadArgs {
     pub http: HttpArgs,
 }
 
+/// 抹掉 clap 报错上下文里 `-u` / `-H` 的原始入参,避免把密码或 Authorization token 打进 stderr。
+fn redact_sensitive_error(error: &mut clap::Error) {
+    use clap::error::{ContextKind, ContextValue};
+    let is_sensitive = matches!(
+        error.get(ContextKind::InvalidArg),
+        Some(ContextValue::String(arg)) if arg.contains("--user") || arg.contains("--header")
+    );
+    let has_non_empty_value = matches!(
+        error.get(ContextKind::InvalidValue),
+        Some(ContextValue::String(value)) if !value.is_empty()
+    );
+    if is_sensitive && has_non_empty_value {
+        error.insert(
+            ContextKind::InvalidValue,
+            ContextValue::String("<redacted>".to_string()),
+        );
+    }
+}
+
 /// 解析参数并执行,返回进程退出码。
 pub fn run<I, T>(args: I) -> i32
 where
@@ -290,9 +362,10 @@ where
 {
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
-        // clap 自己会把帮助/版本信息和用法错误打到对的流上,这里只负责转成退出码。
+        // clap 自己会把帮助/版本信息和用法错误打到对的流上,这里只负责脱敏并转成退出码。
         // 用法错误是 2(与 typer/click 一致),`--help` / `--version` 是 0。
-        Err(error) => {
+        Err(mut error) => {
+            redact_sensitive_error(&mut error);
             let _ = error.print();
             return if error.use_stderr() { 2 } else { 0 };
         }
@@ -474,21 +547,28 @@ fn info(args: InfoArgs) -> i32 {
     }
 }
 
-/// 没给 `-o` 时从 URL 路径取 basename,取不到就退回 `download`。
+/// 没给 `-o` 时从 URL 路径取安全的 basename,取不到或不安全就退回 `download`。
 ///
-/// 等价于 Python 的 `os.path.basename(urlsplit(url).path) or "download"`。
-/// 关键是先把 scheme 和 authority 切掉再取 basename:`https://a.example` 的
-/// **path 是空串**,直接对整个 URL 做 basename 会得到主机名。
+/// 等价于 Python 的 `os.path.basename(urlsplit(url).path) or "download"`,同时防止
+/// query/fragment 里的 `/`、`..`/`.` 以及 Windows `\`/`:` 造成的路径穿越。
 fn default_filename(url: &str) -> String {
     let without_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let path = match without_scheme.find('/') {
-        Some(index) => &without_scheme[index..],
+    // 先切掉 query/fragment 再找 `/`,否则 `https://a.example?next=/evil.bin` 会把
+    // query 里的片段误当成路径。
+    let before_query = without_scheme.split(['?', '#']).next().unwrap_or("");
+    let path = match before_query.find('/') {
+        Some(index) => &before_query[index..],
         None => "",
     };
-    let path = path.split(['?', '#']).next().unwrap_or("");
     // 末尾是 `/` 时 basename 为空 —— 和 Python 一样退回固定名,而不是取上一级目录名。
     match path.rsplit('/').next() {
-        Some(name) if !name.is_empty() => name.to_string(),
+        Some(name)
+            if !name.is_empty()
+                && !matches!(name, "." | "..")
+                && !name.contains(['\\', '\0', ':']) =>
+        {
+            name.to_string()
+        }
         _ => "download".to_string(),
     }
 }
@@ -775,5 +855,229 @@ mod tests {
             panic!("应当解析为 upload 子命令");
         };
         assert_eq!(args.method.as_str(), "POST");
+    }
+
+    #[test]
+    fn default_filename_blocks_query_injection_and_path_traversal() {
+        for tricky in [
+            "https://a.example?next=/evil.bin",
+            "https://a.example?next=https://evil.com/pwned.sh",
+            "https://a.example#frag/evil.bin",
+            "https://a.example/dir/..",
+            "https://a.example/dir/.",
+            "https://a.example/..%5Cevil.exe",
+            "https://a.example/..\\..\\evil.exe",
+            "https://a.example/C:evil.exe",
+        ] {
+            if tricky.contains("%5C") {
+                // 百分号编码的字符在本地只是普通文件名，不触发目录穿越。
+                assert_eq!(default_filename(tricky), "..%5Cevil.exe");
+            } else {
+                assert_eq!(default_filename(tricky), "download", "输入: {tricky}");
+            }
+        }
+    }
+
+    #[test]
+    fn sensitive_parse_errors_redact_credentials_and_tokens() {
+        for (args, secret) in [
+            (
+                vec!["funget", "download", "http://x/y", "-u", "TOPSECRET_PW"],
+                "TOPSECRET_PW",
+            ),
+            (
+                vec!["funget", "download", "http://x/y", "--user=TOPSECRET_EQ"],
+                "TOPSECRET_EQ",
+            ),
+            (
+                vec![
+                    "funget",
+                    "upload",
+                    "a.bin",
+                    "http://x/u",
+                    "-u",
+                    "TOPSECRET_UP",
+                ],
+                "TOPSECRET_UP",
+            ),
+            (
+                vec!["funget", "info", "http://x/y", "--header=TOPSECRET_INFO"],
+                "TOPSECRET_INFO",
+            ),
+            (
+                vec![
+                    "funget",
+                    "download",
+                    "http://x/y",
+                    "-H",
+                    "Authorization Bearer TOPSECRET_TOK",
+                ],
+                "TOPSECRET_TOK",
+            ),
+            (
+                vec!["funget", "download", "http://x/y", "-H", ": TOPSECRET_TOK"],
+                "TOPSECRET_TOK",
+            ),
+            (
+                vec![
+                    "funget",
+                    "download",
+                    "http://x/y",
+                    "-H",
+                    "Authorization: bad\r\nTOPSECRET_TOK",
+                ],
+                "TOPSECRET_TOK",
+            ),
+            (
+                vec![
+                    "funget",
+                    "download",
+                    "http://x/y",
+                    "-H",
+                    "Bearer TOPSECRET_TOK:part2",
+                ],
+                "TOPSECRET_TOK",
+            ),
+        ] {
+            let mut err = Cli::try_parse_from(args).unwrap_err();
+            redact_sensitive_error(&mut err);
+            let rendered = err.to_string();
+            assert!(
+                !rendered.contains(secret),
+                "错误输出泄漏了凭据 {secret}: {rendered}"
+            );
+            assert!(
+                rendered.contains("<redacted>"),
+                "敏感参数错误应当显示 <redacted>: {rendered}"
+            );
+        }
+
+        // 缺少参数值时不应当把空值伪装成 invalid value '<redacted>'。
+        let mut missing =
+            Cli::try_parse_from(["funget", "download", "http://x/y", "-u"]).unwrap_err();
+        redact_sensitive_error(&mut missing);
+        let missing_text = missing.to_string();
+        assert!(
+            missing_text.contains("a value is required") && !missing_text.contains("<redacted>"),
+            "缺值报错不应被误改为 <redacted>: {missing_text}"
+        );
+
+        // 非敏感参数报错保持原值不被脱敏。
+        let mut non_sensitive =
+            Cli::try_parse_from(["funget", "upload", "a.bin", "http://x/u", "-m", "PATCH"])
+                .unwrap_err();
+        redact_sensitive_error(&mut non_sensitive);
+        let ns_text = non_sensitive.to_string();
+        assert!(
+            ns_text.contains("PATCH") && !ns_text.contains("<redacted>"),
+            "非敏感参数报错不应被脱敏: {ns_text}"
+        );
+    }
+
+    #[test]
+    fn invalid_headers_numeric_bounds_and_github_repo_are_usage_errors() {
+        for bad in [
+            vec!["funget", "download", "http://x/y", "-H", "Bad Name: val"],
+            vec!["funget", "download", "http://x/y", "-H", "X-Key: a\r\nb"],
+            vec!["funget", "download", "http://x/y", "--timeout", "0"],
+            vec![
+                "funget",
+                "upload",
+                "a.bin",
+                "http://x/u",
+                "--timeout",
+                "9223372036854775808",
+            ],
+            vec!["funget", "download", "http://x/y", "-w", "0"],
+            vec!["funget", "download", "http://x/y", "-b", "0"],
+            vec!["funget", "upload", "a.bin", "http://x/u", "-c", "0"],
+            vec!["funget", "upload", "a.bin", "http://x/u", "-c=-1"],
+            vec!["funget", "upload", "a.bin", "http://x/u", "-r=-1"],
+            vec!["funget", "download", "--github", "badrepo", "asset.bin"],
+            vec!["funget", "download", "--github", "a/..", "asset.bin"],
+        ] {
+            assert_eq!(run(bad.clone()), 2, "{bad:?} 应当返回用法错误退出码 2");
+        }
+        // `upload -r 0` 表示不重试、`--timeout i64::MAX` 为允许上界，均应当被接受。
+        assert!(
+            Cli::try_parse_from(["funget", "upload", "a.bin", "http://x/u", "-r", "0"]).is_ok()
+        );
+        assert!(Cli::try_parse_from([
+            "funget",
+            "upload",
+            "a.bin",
+            "http://x/u",
+            "--timeout",
+            "9223372036854775807",
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn download_cli_enforces_sha256_verification() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let body = b"funget cli sha256 verification payload";
+        let expected_sha = {
+            let digest = ring::digest::digest(&ring::digest::SHA256, body);
+            digest
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req = [0u8; 1024];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                if !req[..n].starts_with(b"HEAD") {
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+
+        let base = std::env::temp_dir().join(format!("funget-cli-sha-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        let out = base.join("asset.bin");
+        let out_str = out.to_str().unwrap().to_string();
+        let url = format!("http://{addr}/asset.bin");
+
+        assert_eq!(
+            run([
+                "funget",
+                "download",
+                &url,
+                "-o",
+                &out_str,
+                "--single",
+                "-s",
+                "--sha256",
+                &expected_sha,
+            ]),
+            0
+        );
+        // 摘要不匹配时即使文件已存在被跳过，也必须返回退出码 1。
+        let wrong_sha = "0".repeat(64);
+        assert_eq!(
+            run([
+                "funget", "download", &url, "-o", &out_str, "--single", "-s", "--sha256",
+                &wrong_sha,
+            ]),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+        drop(handle);
     }
 }

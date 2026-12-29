@@ -789,3 +789,1271 @@ fn redirect_limit_is_enforced() {
     ));
     assert_eq!(std::fs::read(&allowed).expect("读回文件"), body);
 }
+
+// ---------------------------------------------------------------------------
+// 回归测试：覆盖协议边界、断线恢复、竞态、一致性保护与变异测试暴露的盲区。
+// ---------------------------------------------------------------------------
+
+struct RawHttpRequest {
+    method: String,
+    headers: Vec<(String, String)>,
+}
+
+impl RawHttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn header_count(&self, name: &str) -> usize {
+        self.headers.iter().filter(|(k, _)| k == name).count()
+    }
+}
+
+async fn read_raw_request(stream: &mut tokio::net::TcpStream) -> Option<RawHttpRequest> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.split("\r\n");
+    let method = lines
+        .next()?
+        .split(' ')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let headers = lines
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+        .collect();
+    Some(RawHttpRequest { method, headers })
+}
+
+fn spawn_raw_server<F, Fut>(handler: F) -> String
+where
+    F: Fn(tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let handler = Arc::new(handler);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("创建测试运行时");
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听端口");
+            tx.send(listener.local_addr().expect("取地址"))
+                .expect("回传地址");
+            while let Ok((stream, _)) = listener.accept().await {
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move { h(stream).await });
+            }
+        });
+    });
+    let addr = rx.recv().expect("等待就绪");
+    format!("http://{addr}/payload.bin")
+}
+
+/// 不支持 Range 的服务端在 `download_multi` 中途断线后，自动重试与 `--resume` 都必须能恢复。
+#[test]
+fn multi_non_range_disconnect_recovers_on_retry_and_resume() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let body = Arc::new(payload(256 * 1024));
+    let get_count = Arc::new(AtomicUsize::new(0));
+    let body_c = Arc::clone(&body);
+    let gc = Arc::clone(&get_count);
+
+    let url = spawn_raw_server(move |mut stream| {
+        let body = Arc::clone(&body_c);
+        let gc = Arc::clone(&gc);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"nr1\"\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            if req.method == "HEAD" {
+                return;
+            }
+            // 第 1 次 GET 是 probe_range_support；第 2 次 GET 模拟中途断线，之后恢复正常。
+            let n = gc.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                let _ = stream.write_all(&body[..32 * 1024]).await;
+            } else {
+                let _ = stream.write_all(&body).await;
+            }
+            let _ = stream.flush().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let retry_out = dir.path().join("retry.bin");
+    assert!(download_multi(
+        &url,
+        retry_out.to_str().unwrap(),
+        &options(|o| {
+            o.max_retries = 1;
+            o.http.max_retries = 0;
+        })
+    ));
+    assert_eq!(std::fs::read(&retry_out).unwrap(), *body);
+
+    // 模拟 --resume 场景：第 1 次断线留下 sidecar，第 2 次重跑应当从 200 OK 正常恢复并删掉 sidecar。
+    get_count.store(0, Ordering::SeqCst);
+    let resume_out = dir.path().join("resume.bin");
+    assert!(!download_multi(
+        &url,
+        resume_out.to_str().unwrap(),
+        &options(|o| {
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+            o.resume = true;
+        })
+    ));
+    assert!(sidecar(&resume_out).exists());
+    assert!(download_multi(
+        &url,
+        resume_out.to_str().unwrap(),
+        &options(|o| {
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+            o.resume = true;
+        })
+    ));
+    assert_eq!(std::fs::read(&resume_out).unwrap(), *body);
+    assert!(!sidecar(&resume_out).exists());
+}
+
+/// `HEAD` 返回 403/405（如对象存储预签名 GET 链接）但 `GET` 返回 200 时，所有下载路径都应成功；
+/// 且传 `known_size`（`filesize`）时不得再发出任何 `HEAD` 请求。
+#[test]
+fn head_403_with_get_200_and_known_size_skips_head() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let body = Arc::new(payload(64 * 1024));
+    let head_hits = Arc::new(AtomicUsize::new(0));
+    let body_c = Arc::clone(&body);
+    let hh = Arc::clone(&head_hits);
+
+    let url = spawn_raw_server(move |mut stream| {
+        let body = Arc::clone(&body_c);
+        let hh = Arc::clone(&hh);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            if req.method == "HEAD" {
+                hh.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return;
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let p_single = dir.path().join("single.bin");
+    assert!(download_single(
+        &url,
+        p_single.to_str().unwrap(),
+        &options(|o| {
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+    assert_eq!(std::fs::read(&p_single).unwrap(), *body);
+
+    let p_auto = dir.path().join("auto.bin");
+    assert!(download_auto(
+        &url,
+        p_auto.to_str().unwrap(),
+        None,
+        &options(|o| {
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+    assert_eq!(std::fs::read(&p_auto).unwrap(), *body);
+
+    // 传入 known_size 时不得发 HEAD。
+    head_hits.store(0, Ordering::SeqCst);
+    let p_known = dir.path().join("known.bin");
+    assert!(download_single(
+        &url,
+        p_known.to_str().unwrap(),
+        &options(|o| {
+            o.known_size = Some(body.len() as u64);
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+    assert_eq!(head_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&p_known).unwrap(), *body);
+
+    // known_size=Some(0) 按大小未知处理，会触发探测并成功下载。
+    let p_zero = dir.path().join("zero_known.bin");
+    assert!(download_multi(
+        &url,
+        p_zero.to_str().unwrap(),
+        &options(|o| {
+            o.known_size = Some(0);
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+    assert_eq!(std::fs::read(&p_zero).unwrap(), *body);
+
+    // HEAD 405 + GET 200 的 0 字节文件在 multi 路径也应委托单线程并成功。
+    let empty_url = spawn_raw_server(|mut stream| async move {
+        let Some(req) = read_raw_request(&mut stream).await else {
+            return;
+        };
+        if req.method == "HEAD" {
+            let _ = stream
+                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+    });
+    let p_empty = dir.path().join("empty.bin");
+    assert!(download_multi(
+        &empty_url,
+        p_empty.to_str().unwrap(),
+        &options(|o| {
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+    assert_eq!(std::fs::read(&p_empty).unwrap(), b"");
+}
+
+/// `HEAD` 返回 200 但不带 `Content-Length` 时，必须回退到 `GET` 读取大小。
+#[test]
+fn head_without_content_length_falls_back_to_get() {
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let body = Arc::new(payload(4096));
+    let body_c = Arc::clone(&body);
+    let url = spawn_raw_server(move |mut stream| {
+        let body = Arc::clone(&body_c);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            if req.method == "HEAD" {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .await;
+                return;
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+        }
+    });
+
+    let info = funget_core::file_info(&url, "a.bin", &options(|_| {})).expect("探测应当成功");
+    assert_eq!(info.filesize, body.len() as u64);
+}
+
+/// 真实 TOCTOU 场景：HEAD 看到旧 ETag（命中 sidecar 并发出 If-Range），随后 GET 瞬间资源已改版且长度变化，
+/// 服务端按 If-Range 回完整 200 OK，单线程续传应刷新长度并成功落盘新版文件。
+#[test]
+fn single_resume_handles_toctou_if_range_200_with_changed_size() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncWriteExt;
+
+    let v1 = Arc::new(payload(64 * 1024));
+    let v2 = Arc::new(payload(80 * 1024));
+    let seen_if_range = Arc::new(Mutex::new(Vec::<String>::new()));
+    let get_calls = Arc::new(AtomicUsize::new(0));
+
+    let v1_c = Arc::clone(&v1);
+    let v2_c = Arc::clone(&v2);
+    let sir = Arc::clone(&seen_if_range);
+    let gc = Arc::clone(&get_calls);
+
+    let url = spawn_raw_server(move |mut stream| {
+        let v1 = Arc::clone(&v1_c);
+        let v2 = Arc::clone(&v2_c);
+        let sir = Arc::clone(&sir);
+        let gc = Arc::clone(&gc);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            if req.method == "HEAD" {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                    v1.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                return;
+            }
+            if let Some(ir) = req.header("if-range") {
+                sir.lock().unwrap().push(ir.to_string());
+            }
+            let call = gc.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                // 首次下载传到 16 KiB 中断。
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                    v1.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&v1[..16 * 1024]).await;
+            } else {
+                // 续传 GET 收到 If-Range: "v1"，但此时远端已换成更长的 v2 -> 回完整 200 OK。
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n",
+                    v2.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&v2).await;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("toctou.bin");
+    let cfg = |o: &mut DownloadOptions| {
+        o.resume = true;
+        o.max_retries = 0;
+        o.http.max_retries = 0;
+    };
+
+    assert!(!download_single(
+        &url,
+        target.to_str().unwrap(),
+        &options(cfg)
+    ));
+    assert!(download_single(
+        &url,
+        target.to_str().unwrap(),
+        &options(cfg)
+    ));
+    assert_eq!(seen_if_range.lock().unwrap().as_slice(), ["\"v1\""]);
+    assert_eq!(std::fs::read(&target).unwrap(), *v2);
+    assert!(!sidecar(&target).exists());
+}
+
+/// 弱 ETag (`W/"..."`) 不得放进 `If-Range`，应当退回 `Last-Modified` 让 RFC 合规服务端顺利续传；
+/// 同时验证 `Content-Range: bytes offset-end/*` 被接受而错误偏移被拒绝。
+#[test]
+fn single_resume_skips_weak_etag_and_validates_content_range() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncWriteExt;
+
+    let body = Arc::new(payload(64 * 1024));
+    let lm = "Wed, 21 Oct 2025 07:28:00 GMT";
+    let seen_if_range = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mode = Arc::new(AtomicUsize::new(0)); // 0=truncate, 1=bad Content-Range, 2=valid 206 with /*
+
+    let body_c = Arc::clone(&body);
+    let sir = Arc::clone(&seen_if_range);
+    let mode_c = Arc::clone(&mode);
+
+    let url = spawn_raw_server(move |mut stream| {
+        let body = Arc::clone(&body_c);
+        let sir = Arc::clone(&sir);
+        let mode = Arc::clone(&mode_c);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            if req.method == "HEAD" {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: W/\"weak1\"\r\nLast-Modified: {lm}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                return;
+            }
+            if let Some(ir) = req.header("if-range") {
+                sir.lock().unwrap().push(ir.to_string());
+            }
+            let current_mode = mode.load(Ordering::SeqCst);
+            if current_mode == 0 {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: W/\"weak1\"\r\nLast-Modified: {lm}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body[..16 * 1024]).await;
+            } else if current_mode == 1 {
+                let slice = &body[16 * 1024..];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nConnection: close\r\n\r\n",
+                    slice.len(),
+                    slice.len() - 1,
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(slice).await;
+            } else if current_mode == 3 {
+                // start 与 end 匹配但总长度不匹配 -> 必须拒绝。
+                let start = 16 * 1024;
+                let slice = &body[start..];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: W/\"weak1\"\r\nConnection: close\r\n\r\n",
+                    slice.len(),
+                    body.len() - 1,
+                    body.len() * 2
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(slice).await;
+            } else {
+                let start = 16 * 1024;
+                let slice = &body[start..];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/*\r\nETag: W/\"weak1\"\r\nConnection: close\r\n\r\n",
+                    slice.len(),
+                    body.len() - 1
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(slice).await;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("weak.bin");
+    let cfg = |o: &mut DownloadOptions| {
+        o.resume = true;
+        o.max_retries = 0;
+        o.http.max_retries = 0;
+    };
+
+    assert!(!download_single(
+        &url,
+        target.to_str().unwrap(),
+        &options(cfg)
+    ));
+    mode.store(1, Ordering::SeqCst);
+    assert!(!download_single(
+        &url,
+        target.to_str().unwrap(),
+        &options(cfg)
+    ));
+    mode.store(3, Ordering::SeqCst);
+    assert!(!download_single(
+        &url,
+        target.to_str().unwrap(),
+        &options(cfg)
+    ));
+    mode.store(2, Ordering::SeqCst);
+    assert!(download_single(
+        &url,
+        target.to_str().unwrap(),
+        &options(cfg)
+    ));
+
+    assert_eq!(std::fs::read(&target).unwrap(), *body);
+    let headers = seen_if_range.lock().unwrap();
+    assert!(!headers.is_empty());
+    assert!(
+        headers.iter().all(|h| h == lm),
+        "应当用 Last-Modified 而不是弱 ETag: {headers:?}"
+    );
+
+    // 只有弱 ETag（无 Last-Modified）时：不发 If-Range，且 206 响应 ETag 变化时必须拒绝。
+    let weak_only_if_range = Arc::new(Mutex::new(Vec::<String>::new()));
+    let w_sir = Arc::clone(&weak_only_if_range);
+    let w_body = Arc::clone(&body);
+    let w_phase = Arc::new(AtomicUsize::new(0));
+    let w_phase_c = Arc::clone(&w_phase);
+    let weak_only_url = spawn_raw_server(move |mut stream| {
+        let sir = Arc::clone(&w_sir);
+        let body = Arc::clone(&w_body);
+        let phase = Arc::clone(&w_phase_c);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            if req.method == "HEAD" {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: W/\"v1\"\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                return;
+            }
+            if let Some(ir) = req.header("if-range") {
+                sir.lock().unwrap().push(ir.to_string());
+            }
+            if phase.load(Ordering::SeqCst) == 0 {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: W/\"v1\"\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body[..16 * 1024]).await;
+            } else {
+                let start = 16 * 1024;
+                let slice = &body[start..];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: W/\"v2\"\r\nConnection: close\r\n\r\n",
+                    slice.len(),
+                    body.len() - 1,
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(slice).await;
+            }
+        }
+    });
+    let weak_only_target = dir.path().join("weak_only.bin");
+    assert!(!download_single(
+        &weak_only_url,
+        weak_only_target.to_str().unwrap(),
+        &options(cfg)
+    ));
+    w_phase.store(1, Ordering::SeqCst);
+    assert!(!download_single(
+        &weak_only_url,
+        weak_only_target.to_str().unwrap(),
+        &options(cfg)
+    ));
+    assert!(
+        weak_only_if_range.lock().unwrap().is_empty(),
+        "仅弱 ETag 时不应发送 If-Range"
+    );
+}
+
+/// 单线程下载：校验干净截断的短响应失败、以及跳过已有文件 / overwrite / sidecar 守卫。
+#[test]
+fn single_download_detects_clean_short_body_and_honors_skip_guard() {
+    use tokio::io::AsyncWriteExt;
+
+    let body = payload(32 * 1024);
+    let server = TestServer::start(body.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("skip.bin");
+
+    let placeholder = vec![0xCCu8; body.len()];
+    std::fs::write(&target, &placeholder).unwrap();
+    assert!(download_single(
+        &server.url(),
+        target.to_str().unwrap(),
+        &options(|_| {})
+    ));
+    assert_eq!(std::fs::read(&target).unwrap(), placeholder);
+
+    // 存在 sidecar 时即便大小一致也不能跳过。
+    std::fs::write(sidecar(&target), b"{}").unwrap();
+    assert!(download_single(
+        &server.url(),
+        target.to_str().unwrap(),
+        &options(|_| {})
+    ));
+    assert_eq!(std::fs::read(&target).unwrap(), body);
+    assert!(!sidecar(&target).exists());
+
+    // overwrite=true 时必须覆盖。
+    std::fs::write(&target, &placeholder).unwrap();
+    assert!(download_single(
+        &server.url(),
+        target.to_str().unwrap(),
+        &options(|o| o.overwrite = true)
+    ));
+    assert_eq!(std::fs::read(&target).unwrap(), body);
+
+    // 服务端 HEAD 宣称 1024 字节，但 GET 只干净返回 512 字节（Content-Length: 512，无 TCP 报错）-> 应判定不完整失败。
+    let short_url = spawn_raw_server(|mut stream| async move {
+        let Some(req) = read_raw_request(&mut stream).await else {
+            return;
+        };
+        if req.method == "HEAD" {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 512\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = stream.write_all(&[0x55u8; 512]).await;
+    });
+    let short_out = dir.path().join("short.bin");
+    assert!(!download_single(
+        &short_url,
+        short_out.to_str().unwrap(),
+        &options(|o| {
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+}
+
+/// 多线程一致性与边界保护：
+/// 1. 下载中途 ETag 漂移必须立刻中止、截断文件并删除 sidecar，绝不拼出坏文件；
+/// 2. 206 偏移不符、少 1 字节必须拒绝；多给尾字节必须裁切；
+/// 3. 目标文件残缺时必须丢弃旧 sidecar 重下；已完成的分块续传时应跳过；
+/// 4. 远端 `Content-Length: u64::MAX` 必须优雅返回 `false` 而非 OOM SIGABRT。
+#[test]
+fn multi_protects_integrity_against_drift_bad_ranges_and_extreme_sizes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let v1 = Arc::new(payload(2 * MIB));
+    let v2: Arc<Vec<u8>> = Arc::new(v1.iter().map(|b| b ^ 0xFF).collect());
+
+    // 1. 下载中途远端 ETag 改变（即使忽略 If-Range 仍返回 206 + 新 ETag）-> 必须中止失败。
+    let v1_c = Arc::clone(&v1);
+    let v2_c = Arc::clone(&v2);
+    let chunk_seq = Arc::new(AtomicUsize::new(0));
+    let cs = Arc::clone(&chunk_seq);
+    let drift_url = spawn_raw_server(move |mut stream| {
+        let v1 = Arc::clone(&v1_c);
+        let v2 = Arc::clone(&v2_c);
+        let cs = Arc::clone(&cs);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            let is_probe = req.method == "HEAD" || req.header("range") == Some("bytes=0-100");
+            let (body, etag) = if is_probe || cs.fetch_add(1, Ordering::SeqCst) == 0 {
+                (v1.as_slice(), "\"v1\"")
+            } else {
+                (v2.as_slice(), "\"v2\"")
+            };
+            if req.method == "HEAD" {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                return;
+            }
+            let spec = req.header("range").unwrap().strip_prefix("bytes=").unwrap();
+            let (s, e) = spec.split_once('-').unwrap();
+            let (start, end): (usize, usize) = (s.parse().unwrap(), e.parse().unwrap());
+            let slice = &body[start..=end];
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                slice.len(),
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(slice).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let drift_out = dir.path().join("drift.bin");
+    assert!(!download_multi(
+        &drift_url,
+        drift_out.to_str().unwrap(),
+        &options(|o| {
+            o.worker_num = 1;
+            o.block_size = 1;
+            o.resume = true;
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+    assert_eq!(std::fs::metadata(&drift_out).unwrap().len(), 0);
+    assert!(!sidecar(&drift_out).exists());
+
+    // 2a. 206 返回错误起始偏移 -> 必须失败。
+    let v1_b = Arc::clone(&v1);
+    let bad_offset_url = spawn_raw_server(move |mut stream| {
+        let v1 = Arc::clone(&v1_b);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            if req.method == "HEAD" {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    v1.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                return;
+            }
+            let spec = req.header("range").unwrap().strip_prefix("bytes=").unwrap();
+            let (s, e) = spec.split_once('-').unwrap();
+            let (start, end): (usize, usize) = (s.parse().unwrap(), e.parse().unwrap());
+            let len = end - start + 1;
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes 0-{}/{}\r\nConnection: close\r\n\r\n",
+                len - 1,
+                v1.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&v1[..len]).await;
+        }
+    });
+    assert!(!download_multi(
+        &bad_offset_url,
+        dir.path().join("bad_offset.bin").to_str().unwrap(),
+        &options(|o| {
+            o.worker_num = 1;
+            o.block_size = 1;
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+
+    // 2b. 206 少给 1 字节 -> 必须失败（不能把 *cursor == end 误判完成）。
+    let short_block_url = spawn_raw_server(|mut stream| async move {
+        let Some(req) = read_raw_request(&mut stream).await else {
+            return;
+        };
+        if req.method == "HEAD" {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+        if req.header("range") == Some("bytes=0-100") {
+            let _ = stream
+                .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 101\r\nContent-Range: bytes 0-100/4096\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.write_all(&[1u8; 101]).await;
+            return;
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4095\r\nContent-Range: bytes 0-4094/4096\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = stream.write_all(&[1u8; 4095]).await;
+    });
+    assert!(!download_multi(
+        &short_block_url,
+        dir.path().join("short_block.bin").to_str().unwrap(),
+        &options(|o| {
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+
+    // 2c. 206 多给多余字节 -> 应裁切到区间右界并成功落盘正确内容。
+    let v1_over = Arc::clone(&v1);
+    let over_url = spawn_raw_server(move |mut stream| {
+        let v1 = Arc::clone(&v1_over);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            if req.method == "HEAD" {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    v1.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                return;
+            }
+            let spec = req.header("range").unwrap().strip_prefix("bytes=").unwrap();
+            let (s, e) = spec.split_once('-').unwrap();
+            let (start, end): (usize, usize) = (s.parse().unwrap(), e.parse().unwrap());
+            let mut slice = v1[start..=end].to_vec();
+            if req.header("range") != Some("bytes=0-100") {
+                slice.extend_from_slice(&[0xEEu8; 64]);
+            }
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: close\r\n\r\n",
+                slice.len(),
+                v1.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&slice).await;
+        }
+    });
+    let over_out = dir.path().join("over.bin");
+    assert!(download_multi(
+        &over_url,
+        over_out.to_str().unwrap(),
+        &options(|o| {
+            o.worker_num = 2;
+            o.block_size = 1;
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+    assert_eq!(std::fs::read(&over_out).unwrap(), *v1);
+
+    // 3a. sidecar 存在但目标文件被截断 -> 不能按损坏目标续传，必须重新完整下载。
+    let server = TestServer::start((*v1).clone());
+    let broken_out = dir.path().join("broken_target.bin");
+    let block_ranges = funget_core::download::ranges(v1.len() as u64, 2);
+    let mut state = funget_core::resume::ResumeState::new(
+        &server.url(),
+        v1.len() as u64,
+        Some("\"v1\"".to_string()),
+        None,
+        &block_ranges,
+    );
+    state.blocks[0].done = state.blocks[0].end - state.blocks[0].start + 1;
+    std::fs::write(&broken_out, b"too short").unwrap();
+    funget_core::resume::save(&broken_out, &state).unwrap();
+    assert!(download_multi(
+        &server.url(),
+        broken_out.to_str().unwrap(),
+        &options(|o| {
+            o.worker_num = 2;
+            o.block_size = 1;
+            o.resume = true;
+        })
+    ));
+    assert_eq!(std::fs::read(&broken_out).unwrap(), *v1);
+
+    // 3b. 目标文件完整且块 0 已 100% 完成 -> 续传时只应请求块 1，跳过块 0。
+    let partial_out = dir.path().join("half_done.bin");
+    let mut prefilled = vec![0u8; v1.len()];
+    let b0_end = block_ranges[0].1 as usize;
+    prefilled[..=b0_end].copy_from_slice(&v1[..=b0_end]);
+    std::fs::write(&partial_out, &prefilled).unwrap();
+    funget_core::resume::save(&partial_out, &state).unwrap();
+    let before = server.ranges().len();
+    assert!(download_multi(
+        &server.url(),
+        partial_out.to_str().unwrap(),
+        &options(|o| {
+            o.worker_num = 2;
+            o.block_size = 1;
+            o.resume = true;
+        })
+    ));
+    assert_eq!(std::fs::read(&partial_out).unwrap(), *v1);
+    let new_ranges: Vec<String> = server
+        .ranges()
+        .into_iter()
+        .skip(before)
+        .filter(|r| r != "bytes=0-100")
+        .collect();
+    assert_eq!(
+        new_ranges.len(),
+        1,
+        "块 0 已完成不应重复请求: {new_ranges:?}"
+    );
+    assert!(!new_ranges[0].starts_with("bytes=0-"));
+
+    // 4. 远端 Content-Length: u64::MAX -> 优雅返回 false，绝不 SIGABRT。
+    let huge_url = spawn_raw_server(|mut stream| async move {
+        let Some(req) = read_raw_request(&mut stream).await else {
+            return;
+        };
+        if req.method == "HEAD" {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                u64::MAX
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            return;
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/*\r\nConnection: close\r\n\r\nx")
+            .await;
+    });
+    assert!(!download_multi(
+        &huge_url,
+        dir.path().join("huge.bin").to_str().unwrap(),
+        &options(|o| {
+            o.block_size = 1;
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+}
+
+/// 同时传 `auth` 和 `headers["Authorization"]` 时，线上只应发出一个 `Authorization` 头且值为 Basic 凭据。
+#[test]
+fn basic_auth_replaces_existing_authorization_header() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncWriteExt;
+
+    let seen = Arc::new(Mutex::new(Vec::<(usize, Option<String>)>::new()));
+    let sc = Arc::clone(&seen);
+    let url = spawn_raw_server(move |mut stream| {
+        let sc = Arc::clone(&sc);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            sc.lock().unwrap().push((
+                req.header_count("authorization"),
+                req.header("authorization").map(str::to_string),
+            ));
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest")
+                .await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("auth.bin");
+    assert!(download_single(
+        &url,
+        target.to_str().unwrap(),
+        &options(|o| {
+            o.http.headers = headers_from_pairs([("Authorization", "Bearer old")]);
+            o.http.auth = Some(funget_core::Auth {
+                username: "alice".into(),
+                password: "s3cret".into(),
+            });
+        })
+    ));
+    let entries = seen.lock().unwrap();
+    assert!(!entries.is_empty());
+    for (count, value) in entries.iter() {
+        assert_eq!(*count, 1, "不应发出重复的 Authorization 头: {entries:?}");
+        assert_eq!(value.as_deref(), Some("Basic YWxpY2U6czNjcmV0"));
+    }
+}
+
+/// 无 `Content-Length` 的非空 `Transfer-Encoding: chunked` 流应成功落盘，
+/// 且当 `200 OK` 切到未知长度 chunked 流时即便中途断开也不得残留旧 sidecar。
+#[test]
+fn single_download_chunked_non_empty_succeeds_and_clears_stale_sidecar() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let mode = Arc::new(AtomicUsize::new(0)); // 0=complete chunked, 1=broken chunked after truncate
+    let mode_c = Arc::clone(&mode);
+    let url = spawn_raw_server(move |mut stream| {
+        let mode = Arc::clone(&mode_c);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            if req.method == "HEAD" {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .await;
+                return;
+            }
+            if mode.load(Ordering::SeqCst) == 0 {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+                    )
+                    .await;
+            } else {
+                // 截断的 chunked 响应：没有终止块 `0\r\n\r\n` -> 触发流错误。
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\nshort",
+                    )
+                    .await;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("chunked.bin");
+    assert!(download_single(
+        &url,
+        target.to_str().unwrap(),
+        &options(|o| {
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+    assert_eq!(std::fs::read(&target).unwrap(), b"hello world");
+
+    // 预置一个旧 sidecar + 完整长度旧文件，随后在未知长度 chunked 流中失败 -> 旧 sidecar 必须被清除。
+    let target2 = dir.path().join("chunked_stale.bin");
+    let old_state =
+        funget_core::resume::ResumeState::new(&url, 64, Some("\"old\"".into()), None, &[(0, 63)]);
+    std::fs::write(&target2, vec![0xAAu8; 64]).unwrap();
+    funget_core::resume::save(&target2, &old_state).unwrap();
+    assert!(sidecar(&target2).exists());
+
+    mode.store(1, Ordering::SeqCst);
+    assert!(!download_single(
+        &url,
+        target2.to_str().unwrap(),
+        &options(|o| {
+            o.resume = true;
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+    assert!(
+        !sidecar(&target2).exists(),
+        "截断目标改下未知长度 chunked 流后不应残留旧 sidecar"
+    );
+}
+
+/// `known_size = Some(pos)` 应驱动多线程实际分块并跳过 HEAD，`known_size = Some(0)` 仍应探测并在 404 时失败。
+#[test]
+fn known_size_drives_multi_split_and_zero_still_probes() {
+    use tokio::io::AsyncWriteExt;
+
+    let body = payload(2 * 1024 * 1024 + 512);
+    let server = TestServer::start(body.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("known_multi.bin");
+
+    assert!(download_multi(
+        &server.url(),
+        target.to_str().unwrap(),
+        &options(|o| {
+            o.worker_num = 2;
+            o.block_size = 1;
+            o.known_size = Some(body.len() as u64);
+        })
+    ));
+    assert_eq!(std::fs::read(&target).unwrap(), body);
+    let data_ranges: Vec<String> = server
+        .ranges()
+        .into_iter()
+        .filter(|r| r != "bytes=0-100")
+        .collect();
+    assert!(
+        data_ranges.len() >= 2,
+        "known_size 应驱动多线程分块请求: {data_ranges:?}"
+    );
+
+    // `known_size = Some(0)` 必须按未知大小处理，探测到真实大小并正常多线程分块。
+    let zero_target = dir.path().join("known_zero_multi.bin");
+    let before_zero = server.ranges().len();
+    assert!(download_multi(
+        &server.url(),
+        zero_target.to_str().unwrap(),
+        &options(|o| {
+            o.worker_num = 2;
+            o.block_size = 1;
+            o.known_size = Some(0);
+        })
+    ));
+    assert_eq!(std::fs::read(&zero_target).unwrap(), body);
+    let zero_ranges: Vec<String> = server
+        .ranges()
+        .into_iter()
+        .skip(before_zero)
+        .filter(|r| r != "bytes=0-100")
+        .collect();
+    assert!(
+        zero_ranges.len() >= 2,
+        "known_size = Some(0) 应当探测真实大小后分块: {zero_ranges:?}"
+    );
+
+    let not_found_url = spawn_raw_server(|mut stream| async move {
+        let _ = read_raw_request(&mut stream).await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+    });
+    assert!(!download_multi(
+        &not_found_url,
+        dir.path().join("zero_404.bin").to_str().unwrap(),
+        &options(|o| {
+            o.known_size = Some(0);
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+}
+
+/// 多线程下载：
+/// 1. 强 ETag / 弱 ETag 退回 Last-Modified 发 `If-Range`，收到 `200 OK` 时立即中止且不重试、清理文件与 sidecar；
+/// 2. `206` 返回 `Content-Range` 超界 (`/*` 且 `end >= filesize`) 或总长度不符时立即中止；
+/// 3. 不支持 Range 的 `whole_file` `200 OK` 返回变化的 `Content-Length` 时立即中止。
+#[test]
+fn multi_if_range_200_fast_aborts_and_content_range_bounds_enforced() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let body = Arc::new(payload(2 * 1024 * 1024 + 256));
+    let lm = "Wed, 21 Oct 2025 07:28:00 GMT";
+
+    // 1. 弱 ETag + Last-Modified -> 发送 Last-Modified 作为 If-Range，收到 200 立即中止且不重试。
+    let seen_if_range = Arc::new(Mutex::new(Vec::<String>::new()));
+    let block_hits = Arc::new(AtomicUsize::new(0));
+    let b1 = Arc::clone(&body);
+    let sir1 = Arc::clone(&seen_if_range);
+    let hits1 = Arc::clone(&block_hits);
+    let url_200 = spawn_raw_server(move |mut stream| {
+        let body = Arc::clone(&b1);
+        let sir = Arc::clone(&sir1);
+        let hits = Arc::clone(&hits1);
+        async move {
+            let Some(req) = read_raw_request(&mut stream).await else {
+                return;
+            };
+            if req.method == "HEAD" {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: W/\"weak\"\r\nLast-Modified: {lm}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                return;
+            }
+            if req.header("range") == Some("bytes=0-100") {
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 101\r\nContent-Range: bytes 0-100/{}\r\nETag: W/\"weak\"\r\nLast-Modified: {lm}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body[..101]).await;
+                return;
+            }
+            if let Some(ir) = req.header("if-range") {
+                sir.lock().unwrap().push(ir.to_string());
+            }
+            hits.fetch_add(1, Ordering::SeqCst);
+            // 服务端判定 If-Range 不匹配，返回 200 OK。
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&body[..1024]).await;
+        }
+    });
+
+    let target_200 = dir.path().join("if_range_200.bin");
+    assert!(!download_multi(
+        &url_200,
+        target_200.to_str().unwrap(),
+        &options(|o| {
+            o.worker_num = 1;
+            o.block_size = 1;
+            o.resume = true;
+            o.max_retries = 2;
+            o.http.max_retries = 2;
+        })
+    ));
+    assert_eq!(
+        block_hits.load(Ordering::SeqCst),
+        1,
+        "If-Range 触发 200 OK 时应快速中止而不是重试"
+    );
+    assert_eq!(seen_if_range.lock().unwrap().as_slice(), [lm]);
+    assert_eq!(std::fs::metadata(&target_200).unwrap().len(), 0);
+    assert!(!sidecar(&target_200).exists());
+
+    // 2. 206 返回 `Content-Range: bytes 0-5000/*`（超界）与总长度不符 -> 立即中止。
+    for bad_cr in [
+        "bytes 0-5000/*".to_string(),
+        format!("bytes 0-4095/{}", 999999),
+    ] {
+        let bad_cr_c = bad_cr.clone();
+        let bad_url = spawn_raw_server(move |mut stream| {
+            let bad_cr = bad_cr_c.clone();
+            async move {
+                let Some(req) = read_raw_request(&mut stream).await else {
+                    return;
+                };
+                if req.method == "HEAD" {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+                if req.header("range") == Some("bytes=0-100") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 101\r\nContent-Range: bytes 0-100/4096\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = stream.write_all(&[0u8; 101]).await;
+                    return;
+                }
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 4096\r\nContent-Range: {bad_cr}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&[0u8; 4096]).await;
+            }
+        });
+        let out = dir.path().join(if bad_cr.contains('*') {
+            "oob_star.bin"
+        } else {
+            "oob_total.bin"
+        });
+        assert!(!download_multi(
+            &bad_url,
+            out.to_str().unwrap(),
+            &options(|o| {
+                o.worker_num = 1;
+                o.block_size = 1;
+                o.max_retries = 0;
+                o.http.max_retries = 0;
+            })
+        ));
+    }
+
+    // 3. 不支持 Range 的 whole_file 200 OK 返回变化后的 Content-Length -> 中止。
+    let drift_url = spawn_raw_server(|mut stream| async move {
+        let Some(req) = read_raw_request(&mut stream).await else {
+            return;
+        };
+        if req.method == "HEAD" {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+        if req.header("range") == Some("bytes=0-100") {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.write_all(&[1u8; 4096]).await;
+            return;
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = stream.write_all(&[2u8; 8192]).await;
+    });
+    assert!(!download_multi(
+        &drift_url,
+        dir.path().join("whole_drift.bin").to_str().unwrap(),
+        &options(|o| {
+            o.worker_num = 1;
+            o.block_size = 1;
+            o.max_retries = 0;
+            o.http.max_retries = 0;
+        })
+    ));
+}

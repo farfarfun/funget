@@ -59,6 +59,39 @@ fn http_config(
     }
 }
 
+fn non_negative_usize(value: i64) -> usize {
+    if value <= 0 {
+        0
+    } else {
+        usize::try_from(value).unwrap_or(usize::MAX)
+    }
+}
+
+fn non_negative_u64(value: i64) -> u64 {
+    if value <= 0 {
+        0
+    } else {
+        value as u64
+    }
+}
+
+fn validate_common_download(
+    max_retries: i64,
+    timeout: i64,
+    filesize: Option<i64>,
+) -> Option<(u32, u64, Option<u64>)> {
+    if timeout <= 0 || max_retries < 0 {
+        return None;
+    }
+    let known_size = match filesize {
+        Some(size) if size < 0 => return None,
+        Some(0) | None => None,
+        Some(size) => Some(size as u64),
+    };
+    let retries = u32::try_from(max_retries).unwrap_or(u32::MAX);
+    Some((retries, timeout as u64, known_size))
+}
+
 /// 智能下载:`multi` 为 `None` 时自动在单/多线程之间选择。
 #[pyfunction]
 #[pyo3(signature = (
@@ -89,25 +122,30 @@ fn download(
     multi: Option<bool>,
     overwrite: bool,
     prefix: &str,
-    chunk_size: usize,
-    worker_num: usize,
-    block_size: u64,
-    max_retries: u32,
-    filesize: Option<u64>,
+    chunk_size: i64,
+    worker_num: i64,
+    block_size: i64,
+    max_retries: i64,
+    filesize: Option<i64>,
     headers: Option<HashMap<String, String>>,
-    timeout: u64,
+    timeout: i64,
     auth: AuthTuple,
     resume: bool,
     insecure: bool,
     cacert: Option<String>,
     proxy: Option<String>,
 ) -> bool {
+    let Some((max_retries, timeout, known_size)) =
+        validate_common_download(max_retries, timeout, filesize)
+    else {
+        return false;
+    };
     let options = DownloadOptions {
         overwrite,
         prefix: prefix.to_string(),
-        chunk_size,
-        worker_num,
-        block_size,
+        chunk_size: non_negative_usize(chunk_size),
+        worker_num: non_negative_usize(worker_num),
+        block_size: non_negative_u64(block_size),
         max_retries,
         http: http_config(
             headers,
@@ -119,7 +157,7 @@ fn download(
         progress: true,
         plain_progress: false,
         resume,
-        known_size: filesize,
+        known_size,
     };
     // 整个调用期间都放掉 GIL。这是 PyO3 版相对纯 Python 版最直接的收益来源:
     // 下载是纯 IO + 文件写,全程不碰 Python 对象,调用方的其他线程可以照常跑。
@@ -152,24 +190,29 @@ fn multi_thread_download(
     url: &str,
     filepath: &str,
     overwrite: bool,
-    worker_num: usize,
-    block_size: u64,
+    worker_num: i64,
+    block_size: i64,
     prefix: &str,
-    max_retries: u32,
-    filesize: Option<u64>,
+    max_retries: i64,
+    filesize: Option<i64>,
     headers: Option<HashMap<String, String>>,
-    timeout: u64,
+    timeout: i64,
     auth: AuthTuple,
     resume: bool,
     insecure: bool,
     cacert: Option<String>,
     proxy: Option<String>,
 ) -> bool {
+    let Some((max_retries, timeout, known_size)) =
+        validate_common_download(max_retries, timeout, filesize)
+    else {
+        return false;
+    };
     let options = DownloadOptions {
         overwrite,
         prefix: prefix.to_string(),
-        worker_num,
-        block_size,
+        worker_num: non_negative_usize(worker_num),
+        block_size: non_negative_u64(block_size),
         max_retries,
         http: http_config(
             headers,
@@ -179,7 +222,7 @@ fn multi_thread_download(
             transport_options(insecure, cacert, proxy),
         ),
         resume,
-        known_size: filesize,
+        known_size,
         ..DownloadOptions::default()
     };
     py.detach(|| download_multi(url, filepath, &options))
@@ -211,21 +254,26 @@ fn simple_download(
     filepath: &str,
     overwrite: bool,
     prefix: &str,
-    chunk_size: usize,
-    filesize: Option<u64>,
+    chunk_size: i64,
+    filesize: Option<i64>,
     headers: Option<HashMap<String, String>>,
-    timeout: u64,
-    max_retries: u32,
+    timeout: i64,
+    max_retries: i64,
     auth: AuthTuple,
     resume: bool,
     insecure: bool,
     cacert: Option<String>,
     proxy: Option<String>,
 ) -> bool {
+    let Some((max_retries, timeout, known_size)) =
+        validate_common_download(max_retries, timeout, filesize)
+    else {
+        return false;
+    };
     let options = DownloadOptions {
         overwrite,
         prefix: prefix.to_string(),
-        chunk_size,
+        chunk_size: non_negative_usize(chunk_size),
         max_retries,
         http: http_config(
             headers,
@@ -235,7 +283,7 @@ fn simple_download(
             transport_options(insecure, cacert, proxy),
         ),
         resume,
-        known_size: filesize,
+        known_size,
         ..DownloadOptions::default()
     };
     py.detach(|| download_single(url, filepath, &options))
@@ -303,8 +351,8 @@ fn single_upload(
 #[pymodule]
 fn _funget(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // 把 Rust 的 log 宏接到 Python 的 logging 上,farlog/loguru 都能照常拦截,
-    // 下游现有的日志配置不用改。
-    pyo3_log::init();
+    // 下游现有的日志配置不用改。用 try_init 防止子解释器/重复初始化 panic。
+    let _ = pyo3_log::try_init();
 
     module.add_function(wrap_pyfunction!(download, module)?)?;
     module.add_function(wrap_pyfunction!(multi_thread_download, module)?)?;

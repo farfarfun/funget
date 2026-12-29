@@ -69,7 +69,7 @@ fn redirected_to(response: &reqwest::Response, requested: &str) -> Option<String
 }
 
 /// 取出续传用的校验头。两个都可能缺失 —— 很多对象存储只给其中一个。
-fn validators(response: &reqwest::Response) -> (Option<String>, Option<String>) {
+pub(crate) fn validators(response: &reqwest::Response) -> (Option<String>, Option<String>) {
     let header = |name: reqwest::header::HeaderName| {
         response
             .headers()
@@ -81,6 +81,81 @@ fn validators(response: &reqwest::Response) -> (Option<String>, Option<String>) 
         header(reqwest::header::ETAG),
         header(reqwest::header::LAST_MODIFIED),
     )
+}
+
+/// RFC 9110 §8.8.3 强 ETag 判定:带引号、非 `W/` 弱标签且内部不含额外双引号。
+pub(crate) fn strong_etag(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && !trimmed[1..trimmed.len() - 1].contains('"')
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// 选出符合 RFC 9110 §13.1.5 的 `If-Range` 校验值。
+///
+/// RFC 禁止把弱 ETag(`W/"..."`)放进 `If-Range`:服务端按强比较规则永远判定不匹配、
+/// 忽略 Range 返回整文件 200。因此弱 ETag 必须跳过并退回 `Last-Modified`。
+pub(crate) fn if_range_validator<'a>(
+    etag: Option<&'a str>,
+    last_modified: Option<&'a str>,
+) -> Option<&'a str> {
+    etag.and_then(strong_etag).or_else(|| {
+        last_modified.map(str::trim).filter(|value| {
+            !value.is_empty()
+                && !value.starts_with('"')
+                && !value.starts_with("W/")
+                && !value.starts_with("w/")
+        })
+    })
+}
+
+/// 解析后的 RFC 9110 §14.4 `Content-Range: bytes start-end/(total|*)`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContentRange {
+    pub start: u64,
+    pub end: u64,
+    pub total: Option<u64>,
+}
+
+pub(crate) fn parse_content_range(raw: &str) -> Option<ContentRange> {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 5 || !trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"bytes") {
+        return None;
+    }
+    if !trimmed.as_bytes()[5].is_ascii_whitespace() {
+        return None;
+    }
+    let rest = trimmed[6..].trim_start();
+    let (range_spec, total_spec) = rest.split_once('/')?;
+    let (start_str, end_str) = range_spec.split_once('-')?;
+
+    let parse_u64 = |s: &str| -> Option<u64> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+
+    let start = parse_u64(start_str)?;
+    let end = parse_u64(end_str)?;
+    if start > end {
+        return None;
+    }
+    let total = if total_spec == "*" {
+        None
+    } else {
+        let t = parse_u64(total_spec)?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some(ContentRange { start, end, total })
 }
 
 /// 复刻 `Downloader.__get_size()`:先 HEAD,拿不到正数大小再回退到流式 GET。
@@ -141,10 +216,15 @@ pub(crate) async fn read_size(
     Ok(())
 }
 
-/// 复刻 `MultiDownloader.check_available()`:发 `Range: bytes=0-100`,仅当 206 才算支持。
-///
-/// 顺便把重定向跟随完的地址带出来给分块请求用,见 [`RangeProbe`]。
-pub async fn probe_range_support(transport: &Transport, url: &str) -> RangeProbe {
+/// 内部带校验头的 Range 探测结果,不破坏公开结构体 [`RangeProbe`] 的字段布局。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RangeCheck {
+    pub range: RangeProbe,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+async fn probe_range_detailed(transport: &Transport, url: &str) -> RangeCheck {
     let mut extra = HeaderMap::new();
     extra.insert(RANGE, HeaderValue::from_static("bytes=0-100"));
 
@@ -154,21 +234,51 @@ pub async fn probe_range_support(transport: &Transport, url: &str) -> RangeProbe
     {
         Ok(response) => {
             let status = response.status();
-            if status.as_u16() != 206 {
+            let supports = status.as_u16() == 206;
+            if !supports {
                 log::warn!("Range 探测返回状态 {status},按不支持处理");
             }
-            RangeProbe {
-                supports: status.as_u16() == 206,
-                // 即使不支持 Range 也要把地址带出来:那条路径会退回单块下载,
-                // 同样该打解析后的地址。
-                final_url: redirected_to(&response, url),
+            let (etag, last_modified) = if supports || status.is_success() {
+                validators(&response)
+            } else {
+                (None, None)
+            };
+            RangeCheck {
+                range: RangeProbe {
+                    supports,
+                    // 即使不支持 Range 也要把地址带出来:那条路径会退回单块下载,
+                    // 同样该打解析后的地址。
+                    final_url: redirected_to(&response, url),
+                },
+                etag,
+                last_modified,
             }
         }
         Err(error) => {
             log::warn!("Range 支持探测失败: {error}");
-            RangeProbe::default()
+            RangeCheck::default()
         }
     }
+}
+
+/// 复刻 `MultiDownloader.check_available()`:发 `Range: bytes=0-100`,仅当 206 才算支持。
+///
+/// 顺便把重定向跟随完的地址带出来给分块请求用,见 [`RangeProbe`]。
+pub async fn probe_range_support(transport: &Transport, url: &str) -> RangeProbe {
+    probe_range_detailed(transport, url).await.range
+}
+
+pub(crate) async fn range_after_size_detailed(
+    transport: &Transport,
+    url: &str,
+    probe: &SizeProbe,
+) -> RangeCheck {
+    let request_url = transport.redirect_request_url(url, probe.request_url(url));
+    let mut check = probe_range_detailed(transport, request_url).await;
+    if request_url != url && check.range.final_url.is_none() {
+        check.range.final_url.clone_from(&probe.final_url);
+    }
+    check
 }
 
 pub(crate) async fn range_after_size(
@@ -176,12 +286,7 @@ pub(crate) async fn range_after_size(
     url: &str,
     probe: &SizeProbe,
 ) -> RangeProbe {
-    let request_url = transport.redirect_request_url(url, probe.request_url(url));
-    let mut range = probe_range_support(transport, request_url).await;
-    if request_url != url && range.final_url.is_none() {
-        range.final_url.clone_from(&probe.final_url);
-    }
-    range
+    range_after_size_detailed(transport, url, probe).await.range
 }
 
 /// 复刻 `Downloader.validate_url()`:HEAD 且状态码 `< 400`。
@@ -200,6 +305,73 @@ pub async fn validate_url(transport: &Transport, url: &str) -> bool {
             // 脱敏:异常信息里常常原样带着请求 URL。
             log::warn!("URL 校验失败 {}: {error}", safe_url(url));
             false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{if_range_validator, parse_content_range, strong_etag, ContentRange};
+
+    #[test]
+    fn strong_etag_rejects_weak_and_malformed_values() {
+        assert_eq!(strong_etag("\"v1\""), Some("\"v1\""));
+        assert_eq!(strong_etag("  \"abc-123\"  "), Some("\"abc-123\""));
+        assert_eq!(strong_etag("W/\"v1\""), None);
+        assert_eq!(strong_etag("w/\"v1\""), None);
+        assert_eq!(strong_etag("v1"), None);
+        assert_eq!(strong_etag("\""), None);
+        assert_eq!(strong_etag("\"a\"b\""), None);
+    }
+
+    #[test]
+    fn if_range_validator_falls_back_from_weak_etag_to_last_modified() {
+        let lm = "Wed, 21 Oct 2025 07:28:00 GMT";
+        assert_eq!(if_range_validator(Some("\"v1\""), Some(lm)), Some("\"v1\""));
+        assert_eq!(if_range_validator(Some("W/\"v1\""), Some(lm)), Some(lm));
+        assert_eq!(if_range_validator(Some("W/\"v1\""), None), None);
+        assert_eq!(if_range_validator(None, Some("  ")), None);
+        assert_eq!(if_range_validator(None, Some("W/\"bad\"")), None);
+    }
+
+    #[test]
+    fn parses_valid_and_rejects_invalid_content_range_headers() {
+        assert_eq!(
+            parse_content_range("bytes 0-99/100"),
+            Some(ContentRange {
+                start: 0,
+                end: 99,
+                total: Some(100),
+            })
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-0/1"),
+            Some(ContentRange {
+                start: 0,
+                end: 0,
+                total: Some(1),
+            })
+        );
+        assert_eq!(
+            parse_content_range("BYTES   10-99/*"),
+            Some(ContentRange {
+                start: 10,
+                end: 99,
+                total: None,
+            })
+        );
+        for bad in [
+            "",
+            "中文测试/10",
+            "bytes0-1/2",
+            "items 0-1/2",
+            "bytes 10-5/100",
+            "bytes 0-100/100",
+            "bytes +0-10/100",
+            "bytes */100",
+            "bytes 0-10/",
+        ] {
+            assert_eq!(parse_content_range(bad), None, "应当拒绝 {bad:?}");
         }
     }
 }

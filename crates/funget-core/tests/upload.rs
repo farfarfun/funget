@@ -284,4 +284,93 @@ fn caller_headers_are_sent_but_cannot_override_the_framing_headers() {
     assert!(headers.contains(&("x-token".into(), "abc123".into())));
     assert!(headers.contains(&("content-type".into(), "application/octet-stream".into())));
     assert!(headers.contains(&("content-length".into(), "10".into())));
+    drop(captures);
+
+    // POST multipart 同样不得被调用方帧头污染（不产生重复 Content-Type，不退化成 chunked）。
+    assert!(upload(
+        &server.url,
+        &path,
+        &options(|o| {
+            o.method = "POST".into();
+            o.headers = funget_core::headers_from_pairs([
+                ("X-Token", "abc123"),
+                ("Content-Type", "text/plain"),
+                ("Content-Length", "1"),
+                ("Transfer-Encoding", "chunked"),
+            ]);
+        })
+    ));
+    let captures = server.captures();
+    let post_headers = &captures[1].headers;
+    assert!(post_headers.contains(&("x-token".into(), "abc123".into())));
+    let ct_headers: Vec<&String> = post_headers
+        .iter()
+        .filter(|(k, _)| k == "content-type")
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(
+        ct_headers.len(),
+        1,
+        "POST 不应发出重复的 Content-Type: {ct_headers:?}"
+    );
+    assert!(ct_headers[0].starts_with("multipart/form-data"));
+    assert!(
+        post_headers.iter().any(|(k, _)| k == "content-length"),
+        "POST 应当带明确的 Content-Length 而不是退化成 chunked: {post_headers:?}"
+    );
+    assert!(
+        !post_headers.iter().any(|(k, _)| k == "transfer-encoding"),
+        "POST 不应退化成 chunked: {post_headers:?}"
+    );
+}
+
+/// 流式上传遇到无法自动重放的 3xx 重定向时，必须判定失败，不得在 0 字节送达的情况下静默返回 true。
+#[test]
+fn upload_fails_on_unfollowed_redirect() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("创建测试运行时");
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听端口");
+            tx.send(listener.local_addr().expect("取地址"))
+                .expect("回传地址");
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/dst\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+    });
+    let addr = rx.recv().expect("等待服务就绪");
+    let (_dir, path) = fixture(b"redirect payload");
+
+    assert!(!upload(
+        &format!("http://{addr}/upload"),
+        &path,
+        &options(|o| o.max_retries = 0)
+    ));
+}
+
+/// `max_retries = 0` 是合法入参，且超大 `chunk_size` 不应触发 OOM SIGABRT。
+#[test]
+fn upload_accepts_zero_retries_and_clamps_huge_chunk_size() {
+    let server = Server::start();
+    let (_dir, path) = fixture(b"small payload");
+
+    assert!(upload(
+        &server.url,
+        &path,
+        &options(|o| {
+            o.max_retries = 0;
+            o.chunk_size = i64::MAX;
+        })
+    ));
+    assert_eq!(server.captures().len(), 1);
+    assert_eq!(server.captures()[0].body, b"small payload");
 }

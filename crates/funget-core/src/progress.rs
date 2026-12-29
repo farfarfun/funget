@@ -1,12 +1,23 @@
 use std::io::{IsTerminal, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 use indicatif::{BinaryBytes, FormattedDuration, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use tokio::task::AbortHandle;
+
+struct PlainGuard(AbortHandle);
+
+impl Drop for PlainGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Clone)]
 pub struct Progress {
     bar: ProgressBar,
     plain: bool,
+    plain_task: Option<Arc<PlainGuard>>,
 }
 
 impl Progress {
@@ -31,9 +42,9 @@ impl Progress {
         let bar = ProgressBar::with_draw_target(total, target);
         bar.set_prefix(prefix.to_string());
 
-        if plain {
+        let plain_task = if plain {
             let weak = bar.downgrade();
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     let Some(bar) = weak.upgrade() else { break };
@@ -43,6 +54,7 @@ impl Progress {
                     write_plain(&bar);
                 }
             });
+            Some(Arc::new(PlainGuard(handle.abort_handle())))
         } else {
             let template = if total.is_some() {
                 "{prefix}{bar:32.cyan/blue} {bytes}/{total_bytes} {binary_bytes_per_sec} eta {eta}"
@@ -52,15 +64,21 @@ impl Progress {
             if let Ok(style) = ProgressStyle::with_template(template) {
                 bar.set_style(style.progress_chars("=> "));
             }
-        }
+            None
+        };
 
-        Self { bar, plain }
+        Self {
+            bar,
+            plain,
+            plain_task,
+        }
     }
 
     pub fn hidden() -> Self {
         Self {
             bar: ProgressBar::hidden(),
             plain: false,
+            plain_task: None,
         }
     }
 
@@ -73,6 +91,12 @@ impl Progress {
         self.bar.reset_eta();
     }
 
+    pub(crate) fn rewind(&self, delta: u64) {
+        let pos = self.bar.position().saturating_sub(delta);
+        self.bar.set_position(pos);
+        self.bar.reset_eta();
+    }
+
     pub fn set_prefix(&self, prefix: String) {
         self.bar.set_prefix(prefix);
     }
@@ -82,9 +106,12 @@ impl Progress {
     }
 
     pub fn finish(&self) {
+        if let Some(task) = &self.plain_task {
+            task.0.abort();
+        }
         if self.plain {
-            write_plain(&self.bar);
             self.bar.abandon();
+            write_plain(&self.bar);
         } else {
             self.bar.finish_and_clear();
         }
