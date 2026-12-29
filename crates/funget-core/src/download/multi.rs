@@ -1,23 +1,28 @@
 use std::fs::{File, OpenOptions};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
-use reqwest::header::{HeaderMap, HeaderValue, RANGE};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
 use reqwest::Method;
 
-use crate::client::Transport;
+use crate::client::{backoff, Transport};
 use crate::error::{Error, Result};
 use crate::io::{already_complete, ensure_parent_dir, write_at};
-use crate::probe::{range_after_size, SizeProbe};
+use crate::probe::{
+    if_range_validator, parse_content_range, range_after_size_detailed, RangeCheck,
+};
 use crate::progress::Progress;
 use crate::resume::{self, BlockState, ResumeState, Tracker};
 
-use super::DownloadOptions;
+use super::{DownloadOptions, ResolvedProbe};
 
 /// 最小分块大小,单位 MiB。对应 `MultiDownloader.__init__` 的 `min_block_size=1`。
 pub const MIN_BLOCK_SIZE_MIB: u64 = 1;
+
+/// 分块数量上限:防止恶意或异常远端 `Content-Length: u64::MAX` 在分配区间表时触发 OOM SIGABRT。
+const MAX_BLOCKS: usize = 1_000_000;
 
 /// 分块数量:`max(1, min(filesize/block, filesize/min_block))`。
 ///
@@ -32,6 +37,40 @@ pub fn blocks_num(filesize: u64, block_size_mib: u64) -> u64 {
     std::cmp::max(1, std::cmp::min(filesize / block, filesize / min_block))
 }
 
+fn try_ranges(filesize: u64, blocks: u64) -> Option<Vec<(u64, u64)>> {
+    if filesize == 0 {
+        return Some(Vec::new());
+    }
+    if blocks <= 1 {
+        return Some(vec![(0, filesize - 1)]);
+    }
+
+    let count = usize::try_from(blocks).ok().filter(|&n| n <= MAX_BLOCKS)?;
+    let mut list = Vec::new();
+    list.try_reserve_exact(count).ok()?;
+
+    let size = filesize / blocks;
+    let last_byte = filesize - 1;
+    for i in 0..blocks {
+        let start = if i > 0 {
+            i.saturating_mul(size).saturating_add(1)
+        } else {
+            0
+        };
+        let end = if i == blocks - 1 {
+            last_byte
+        } else {
+            start.saturating_add(size).min(last_byte)
+        };
+        if start <= end {
+            list.push((start, end));
+        } else {
+            log::warn!("跳过无效区间 {start}-{end}");
+        }
+    }
+    Some(list)
+}
+
 /// 切分下载区间。
 ///
 /// 逐字复刻 `MultiDownloader.__get_range`(`download/multi.py:62`),**包括**
@@ -40,29 +79,7 @@ pub fn blocks_num(filesize: u64, block_size_mib: u64) -> u64 {
 /// 每个块实际请求的字节区间;"修正"它会让新旧两版发出的 Range 请求对不上,
 /// 差分验证也就失去了意义。
 pub fn ranges(filesize: u64, blocks: u64) -> Vec<(u64, u64)> {
-    if filesize == 0 {
-        return Vec::new();
-    }
-    if blocks <= 1 {
-        return vec![(0, filesize - 1)];
-    }
-
-    let size = filesize / blocks;
-    let mut list = Vec::with_capacity(blocks as usize);
-    for i in 0..blocks {
-        let start = if i > 0 { i * size + 1 } else { 0 };
-        let end = if i == blocks - 1 {
-            filesize - 1
-        } else {
-            start + size
-        };
-        if start <= end {
-            list.push((start, end));
-        } else {
-            log::warn!("跳过无效区间 {start}-{end}");
-        }
-    }
-    list
+    try_ranges(filesize, blocks).unwrap_or_default()
 }
 
 pub(crate) async fn run(
@@ -71,15 +88,23 @@ pub(crate) async fn run(
     filepath: &str,
     options: &DownloadOptions,
 ) -> bool {
-    let probe = super::resolve_probe(transport, url, options).await;
-    let range = range_after_size(transport, url, &probe).await;
+    if options.worker_num == 0 {
+        log::error!("worker_num 必须为正数");
+        return false;
+    }
+    if options.block_size == 0 {
+        log::error!("block_size 必须为正数");
+        return false;
+    }
+    let resolved = super::resolve_probe(transport, url, options).await;
+    let range_check = range_after_size_detailed(transport, url, &resolved.probe).await;
     run_prepared(
         transport,
         url,
-        range.final_url.as_deref().unwrap_or(url),
+        range_check.range.final_url.as_deref().unwrap_or(url),
         filepath,
-        &probe,
-        range.supports,
+        &resolved,
+        &range_check,
         options,
     )
     .await
@@ -97,16 +122,17 @@ pub(crate) async fn run(
 ///
 ///   (指纹存的是 `safe_url()`,query 会被抹掉,所以「同 host 同 path、只换签名」
 ///   那种预签名地址即使拿来当指纹也碰巧稳定。真正会踩到的是 host 或 path 变化那两类。)
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_prepared(
     transport: &Transport,
     url: &str,
     chunk_url: &str,
     filepath: &str,
-    probe: &SizeProbe,
-    supports_range: bool,
+    resolved: &ResolvedProbe,
+    range_check: &RangeCheck,
     options: &DownloadOptions,
 ) -> bool {
+    let probe = &resolved.probe;
+    let supports_range = range_check.range.supports;
     let chunk_url = transport.redirect_request_url(url, chunk_url);
     let path = Path::new(filepath);
     let filename = path
@@ -125,8 +151,8 @@ pub(crate) async fn run_prepared(
         return false;
     }
 
-    if filesize == 0 && probe.head_status.is_some_and(|s| (200..300).contains(&s)) {
-        return super::single::run(transport, url, filepath, Some(probe.clone()), options).await;
+    if filesize == 0 && resolved.reachable {
+        return super::single::run(transport, url, filepath, Some(resolved.clone()), options).await;
     }
 
     let blocks = if supports_range {
@@ -150,11 +176,10 @@ pub(crate) async fn run_prepared(
         return false;
     }
 
-    let range_list = ranges(filesize, blocks);
-    if range_list.is_empty() {
+    let Some(range_list) = try_ranges(filesize, blocks).filter(|list| !list.is_empty()) else {
         log::error!("没有计算出有效的下载区间");
         return false;
-    }
+    };
 
     // 续传与 overwrite 是正交的:overwrite 管「已完整的文件要不要重下」,
     // 续传管「没下完的文件要不要接着下」。指纹校验保证接着下也不会拼错。
@@ -237,7 +262,30 @@ pub(crate) async fn run_prepared(
     );
     progress.restore(resumed_bytes);
 
+    let expected_etag = probe.etag.clone().or_else(|| range_check.etag.clone());
+    let expected_last_modified = probe
+        .last_modified
+        .clone()
+        .or_else(|| range_check.last_modified.clone());
+    let if_range = if_range_validator(expected_etag.as_deref(), expected_last_modified.as_deref())
+        .map(str::to_string);
+
     let file = Arc::new(file);
+    let aborted = Arc::new(AtomicBool::new(false));
+    let ctx = Arc::new(FetchContext {
+        transport: transport.clone(),
+        url: chunk_url.to_string(),
+        file: Arc::clone(&file),
+        filesize,
+        whole_file: total_blocks == 1,
+        if_range,
+        expected_etag,
+        max_retries: options.max_retries,
+        progress: progress.clone(),
+        tracker: Arc::clone(&tracker),
+        aborted: Arc::clone(&aborted),
+    });
+
     let pending: Vec<(usize, BlockState)> = blocks_state
         .into_iter()
         .enumerate()
@@ -245,18 +293,9 @@ pub(crate) async fn run_prepared(
         .collect();
 
     let completed = stream::iter(pending.into_iter().map(|(index, block)| {
-        let transport = transport.clone();
-        let file = Arc::clone(&file);
-        let tracker = Arc::clone(&tracker);
-        let progress = progress.clone();
-        // 刻意是 chunk_url 而不是 url:见本函数顶部那段关于两者分工的说明。
-        let url = chunk_url.to_string();
-        let retries = options.max_retries;
+        let ctx = Arc::clone(&ctx);
         async move {
-            let ok = fetch_block(
-                &transport, &url, &file, index, block, retries, &progress, &tracker,
-            )
-            .await;
+            let ok = fetch_block(&ctx, index, block).await;
             usize::from(ok)
         }
     }))
@@ -270,24 +309,45 @@ pub(crate) async fn run_prepared(
     ));
     progress.finish();
 
-    if completed == total_blocks {
+    let was_aborted = aborted.load(Ordering::Acquire);
+    if completed == total_blocks && !was_aborted {
         resume::remove(path);
         return true;
     }
 
     log::error!("下载失败:{completed}/{total_blocks} 个分块完成");
-    if options.resume {
+    if options.resume && !was_aborted {
         tracker.flush();
         log::info!("已保留续传状态,下次调用可从断点继续");
     } else {
-        // 不开续传时必须把残缺文件截断掉。预分配让它的大小正好等于远端大小,
-        // 下一次 overwrite=False 的调用会命中「已完整」检查,把损坏文件当成下载完成。
+        // 不开续传或检测到远端文件已变化时必须把残缺/过时文件截断并清掉 sidecar。
+        // 预分配让它的大小正好等于远端大小,下一次 overwrite=False 的调用会命中「已完整」检查。
         if let Err(error) = file.set_len(0) {
             log::warn!("截断残缺文件失败: {error}");
         }
         resume::remove(path);
     }
     false
+}
+
+struct FetchContext {
+    transport: Transport,
+    url: String,
+    file: Arc<File>,
+    filesize: u64,
+    whole_file: bool,
+    if_range: Option<String>,
+    expected_etag: Option<String>,
+    max_retries: u32,
+    progress: Progress,
+    tracker: Arc<Tracker>,
+    aborted: Arc<AtomicBool>,
+}
+
+enum FetchOutcome {
+    Complete,
+    Retry,
+    Abort,
 }
 
 /// 新建目标文件并预分配到完整大小,让后续的定位写落在已分配的空间上。
@@ -305,63 +365,52 @@ fn create_target(path: &Path, filesize: u64) -> std::io::Result<File> {
 ///
 /// 对应 `Worker.run()`。重试时**保留游标**,从已写入的位置继续,而不是从块首重来 ——
 /// Python 版也是这个语义(`self.range_curser` 是实例状态)。
-#[allow(clippy::too_many_arguments)]
-async fn fetch_block(
-    transport: &Transport,
-    url: &str,
-    file: &File,
-    index: usize,
-    block: BlockState,
-    max_retries: u32,
-    progress: &Progress,
-    tracker: &Tracker,
-) -> bool {
+async fn fetch_block(ctx: &FetchContext, index: usize, block: BlockState) -> bool {
     let BlockState { start, end, .. } = block;
     let size = end - start + 1;
     let mut cursor = block.cursor();
 
-    for attempt in 0..=max_retries {
+    for attempt in 0..=ctx.max_retries {
+        if ctx.aborted.load(Ordering::Acquire) {
+            return false;
+        }
         if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(1u64 << (attempt - 1))).await;
+            tokio::time::sleep(backoff(attempt - 1)).await;
+            if ctx.aborted.load(Ordering::Acquire) {
+                return false;
+            }
         }
         if cursor > end {
             return true;
         }
 
-        match fetch_once(
-            transport,
-            url,
-            file,
-            end,
-            size,
-            &mut cursor,
-            index,
-            progress,
-            tracker,
-        )
-        .await
-        {
-            Ok(true) => return true,
-            Ok(false) => log::warn!("分块 {start}-{end} 第 {} 次尝试未完成", attempt + 1),
-            Err(error) => log::warn!("分块 {start}-{end} 第 {} 次尝试失败: {error}", attempt + 1),
+        match fetch_once(ctx, index, end, size, &mut cursor).await {
+            Ok(FetchOutcome::Complete) => return true,
+            Ok(FetchOutcome::Abort) => {
+                ctx.aborted.store(true, Ordering::Release);
+                return false;
+            }
+            Ok(FetchOutcome::Retry) => log::warn!(
+                "分块 {start}-{end} 第 {} 次尝试未完成",
+                u64::from(attempt) + 1
+            ),
+            Err(error) => log::warn!(
+                "分块 {start}-{end} 第 {} 次尝试失败: {error}",
+                u64::from(attempt) + 1
+            ),
         }
     }
     false
 }
 
 /// 单次取块,逐条对应 `Worker._download_chunk`。
-#[allow(clippy::too_many_arguments)]
 async fn fetch_once(
-    transport: &Transport,
-    url: &str,
-    file: &File,
+    ctx: &FetchContext,
+    index: usize,
     end: u64,
     size: u64,
     cursor: &mut u64,
-    index: usize,
-    progress: &Progress,
-    tracker: &Tracker,
-) -> Result<bool> {
+) -> Result<FetchOutcome> {
     let mut extra = HeaderMap::new();
     let range = format!("bytes={}-{end}", *cursor);
     extra.insert(
@@ -369,61 +418,126 @@ async fn fetch_once(
         HeaderValue::from_str(&range)
             .map_err(|_| Error::invalid(format!("无法构造 Range 请求头: {range}")))?,
     );
+    if let Some(validator) = &ctx.if_range {
+        if let Ok(value) = HeaderValue::from_str(validator) {
+            extra.insert(IF_RANGE, value);
+        }
+    }
 
     // retries=0 是刻意的:Python 的 Worker 用的是**裸** session(`download/work.py:47`),
     // 不挂 urllib3.Retry,重试全由外层 `fetch_block` 负责。挂两层会让退避次数翻倍。
-    let response = transport.send(Method::GET, url, 0, &extra).await?;
+    let response = ctx.transport.send(Method::GET, &ctx.url, 0, &extra).await?;
     let status = response.status().as_u16();
 
     // 416 不抛异常、直接算这次没成,交给外层决定要不要重试 —— 与 Python 一致。
     if status == 416 {
-        return Ok(false);
+        return Ok(FetchOutcome::Retry);
     }
     if status >= 400 {
         return Err(Error::Status { status });
     }
     if status != 200 && status != 206 {
         log::warn!("意外的状态码: {status}");
-        return Ok(false);
+        return Ok(FetchOutcome::Retry);
     }
-    if status == 200 {
-        // 服务端无视了 Range,整个文件都发过来了。只有「这个块本来就从 0 开始
-        // 且长度正好对得上」才能用,否则直接判失败,免得把整文件写进某个分块的位置。
-        let content_length = response.content_length().unwrap_or(0);
-        if *cursor != 0 || (content_length != 0 && content_length != size) {
-            return Ok(false);
+
+    let limit = if status == 200 {
+        // 服务端无视了 Range,把整个文件发过来了。只有整文件单块才能安全重头接收;
+        // 多分块下收到 200(例如 If-Range 不匹配)必须中止,避免把不同版本拼进同一个文件。
+        if !ctx.whole_file {
+            if ctx.if_range.is_some() {
+                log::error!("远端资源在分块下载期间已变化(If-Range 回退 200),中止下载");
+                return Ok(FetchOutcome::Abort);
+            }
+            return Ok(FetchOutcome::Retry);
         }
-    }
+        if let Some(content_length) = response.content_length() {
+            if content_length != size {
+                log::error!("整文件 200 响应长度不符: 期望 {size}, 实际 {content_length}");
+                return Ok(FetchOutcome::Abort);
+            }
+        }
+        if *cursor > 0 {
+            let prev = *cursor;
+            *cursor = 0;
+            ctx.tracker.rewind(index);
+            ctx.tracker.flush();
+            ctx.progress.rewind(prev);
+            log::info!("服务端返回完整 200 响应,从头重新下载");
+        }
+        end
+    } else {
+        // 206 Partial Content:核对 ETag 与 Content-Range,防止拼接不同版本或写错偏移。
+        if let (Some(expected), Some(actual)) = (
+            ctx.expected_etag.as_deref(),
+            response.headers().get(ETAG).and_then(|v| v.to_str().ok()),
+        ) {
+            if actual.trim() != expected.trim() {
+                log::error!("分块响应 ETag 已变化(期望 {expected}, 实际 {actual}),中止下载");
+                return Ok(FetchOutcome::Abort);
+            }
+        }
+        let Some(cr) = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range)
+        else {
+            log::warn!("分块 206 响应缺少或包含非法 Content-Range");
+            return Ok(FetchOutcome::Retry);
+        };
+        if cr.total.is_some_and(|total| total != ctx.filesize) || cr.end >= ctx.filesize {
+            log::error!("分块响应总长度与探测结果不符,中止下载");
+            return Ok(FetchOutcome::Abort);
+        }
+        if cr.start != *cursor {
+            log::warn!(
+                "分块响应 Content-Range 起始偏移不符: 期望 {}, 实际 {}",
+                *cursor,
+                cr.start
+            );
+            return Ok(FetchOutcome::Retry);
+        }
+        cr.end.min(end)
+    };
 
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
+        if ctx.aborted.load(Ordering::Acquire) {
+            return Ok(FetchOutcome::Abort);
+        }
         let chunk = chunk?;
         if chunk.is_empty() {
             continue;
         }
-        if *cursor > end {
+        if *cursor > limit {
             break;
         }
-        // 服务端可能多给,按区间右界裁掉(对应 Python 的 `chunk[: end - curser + 1]`)。
-        let room = (end - *cursor + 1) as usize;
+        // 服务端可能多给,按区间右界裁掉(对应 Python 的 `chunk[: end - curser + 1]`),
+        // 先 `.min(chunk.len() as u64)` 避免 32 位平台上 `as usize` 截断。
+        let room = (limit - *cursor + 1).min(chunk.len() as u64) as usize;
         let chunk = if chunk.len() > room {
             &chunk[..room]
         } else {
             &chunk[..]
         };
 
-        write_at(file, chunk, *cursor)?;
+        write_at(&ctx.file, chunk, *cursor)?;
         let written = chunk.len() as u64;
         *cursor += written;
-        progress.inc(written);
-        tracker.advance(index, written);
+        ctx.progress.inc(written);
+        ctx.tracker.advance(index, written);
 
-        if *cursor > end {
+        if *cursor > limit {
             break;
         }
     }
 
-    Ok(*cursor > end)
+    Ok(if *cursor > end {
+        FetchOutcome::Complete
+    } else {
+        FetchOutcome::Retry
+    })
 }
 
 #[cfg(test)]
@@ -479,6 +593,22 @@ mod tests {
                 covered.iter().all(|&seen| seen),
                 "{filesize} 字节切 {blocks} 块时存在未覆盖的字节"
             );
+        }
+    }
+
+    #[test]
+    fn ranges_never_ooms_or_exceeds_filesize() {
+        // 超大块数不能触发 Vec::with_capacity 溢出/SIGABRT。
+        assert!(ranges(u64::MAX, u64::MAX).is_empty());
+        assert!(ranges(100, u32::MAX as u64).is_empty());
+
+        // 块数接近或超过文件字节数时,任何区间右界都不得越过 filesize - 1。
+        for (filesize, blocks) in [(1u64, 3u64), (3, 3), (10, 10), (100, 100)] {
+            let list = ranges(filesize, blocks);
+            assert!(!list.is_empty());
+            for (start, end) in list {
+                assert!(start <= end && end < filesize, "区间越界: ({start}, {end})");
+            }
         }
     }
 }

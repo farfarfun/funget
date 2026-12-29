@@ -5,7 +5,6 @@ pub use multi::{blocks_num, ranges, MIN_BLOCK_SIZE_MIB};
 
 use crate::client::{HttpConfig, Transport};
 use crate::error::Result;
-use crate::probe::probe_size;
 use crate::runtime;
 
 /// 自动选择多线程的大小门槛。
@@ -65,18 +64,40 @@ impl Default for DownloadOptions {
     }
 }
 
-/// 取文件大小:调用方给了就直接用,否则探测远端。
-async fn resolve_probe(
+/// 内部探测结果:附带远端可达性标记,避免改动公开结构体 [`crate::probe::SizeProbe`]。
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedProbe {
+    pub probe: crate::probe::SizeProbe,
+    pub reachable: bool,
+}
+
+/// 取文件大小:调用方给了正数就直接用,否则探测远端。
+///
+/// `Some(0)` 按「大小未知」处理,与 Python 版 `filesize or self.__get_size()` 一致。
+pub(crate) async fn resolve_probe(
     transport: &Transport,
     url: &str,
     options: &DownloadOptions,
-) -> crate::probe::SizeProbe {
+) -> ResolvedProbe {
     match options.known_size {
-        Some(size) => crate::probe::SizeProbe {
-            size,
-            ..Default::default()
+        Some(size) if size > 0 => ResolvedProbe {
+            probe: crate::probe::SizeProbe {
+                size,
+                ..Default::default()
+            },
+            reachable: true,
         },
-        None => probe_size(transport, url).await,
+        _ => {
+            let mut probe = crate::probe::SizeProbe::default();
+            let reachable = match crate::probe::read_size(transport, url, &mut probe).await {
+                Ok(()) => true,
+                Err(error) => {
+                    log::error!("探测 {} 文件大小失败: {error}", crate::url::safe_url(url));
+                    false
+                }
+            };
+            ResolvedProbe { probe, reachable }
+        }
     }
 }
 
@@ -123,26 +144,27 @@ pub fn download_auto(
             Some(true) => multi::run(&transport, url, filepath, options).await,
             Some(false) => single::run(&transport, url, filepath, None, options).await,
             None => {
-                let probe = resolve_probe(&transport, url, options).await;
-                if probe.size <= MULTI_THREAD_THRESHOLD {
-                    return single::run(&transport, url, filepath, Some(probe), options).await;
+                let resolved = resolve_probe(&transport, url, options).await;
+                if resolved.probe.size <= MULTI_THREAD_THRESHOLD {
+                    return single::run(&transport, url, filepath, Some(resolved), options).await;
                 }
-                let range = crate::probe::range_after_size(&transport, url, &probe).await;
-                if range.supports {
-                    let chunk_url = range.final_url.as_deref().unwrap_or(url);
+                let range_check =
+                    crate::probe::range_after_size_detailed(&transport, url, &resolved.probe).await;
+                if range_check.range.supports {
+                    let chunk_url = range_check.range.final_url.as_deref().unwrap_or(url);
                     multi::run_prepared(
                         &transport,
                         url,
                         chunk_url,
                         filepath,
-                        &probe,
-                        range.supports,
+                        &resolved,
+                        &range_check,
                         options,
                     )
                     .await
                 } else {
                     // 单线程只发一个 GET,reqwest 内部会跟随重定向,不存在不收敛问题。
-                    single::run(&transport, url, filepath, Some(probe), options).await
+                    single::run(&transport, url, filepath, Some(resolved), options).await
                 }
             }
         }

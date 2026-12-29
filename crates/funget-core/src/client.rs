@@ -167,7 +167,11 @@ impl Transport {
         }
 
         if let Some(proxy) = &options.proxy {
-            builder = builder.proxy(Proxy::all(proxy.as_str())?);
+            // Proxy::all 失败时内部可能嵌套带原始 URL 的 reqwest::Error,
+            // Error::from 只剥离外层 URL,所以这里直接转换成脱敏后的 Invalid 错误。
+            let parsed = Proxy::all(proxy.as_str())
+                .map_err(|_| Error::invalid(format!("代理地址无效: {}", safe_url(proxy))))?;
+            builder = builder.proxy(parsed);
         }
 
         Ok(Self {
@@ -204,10 +208,13 @@ impl Transport {
 
     /// 构造一个已套用请求头与认证的请求。
     pub fn request(&self, method: Method, url: &str, extra: &HeaderMap) -> RequestBuilder {
-        let mut builder = self
-            .client
-            .request(method, url)
-            .headers(self.merge_headers(extra));
+        let mut headers = self.merge_headers(extra);
+        if self.config.auth.is_some() {
+            // basic_auth() 内部走 HeaderMap::append;同时传 headers["Authorization"]
+            // 时先移除旧值,避免线上发出两个 Authorization 请求头。
+            headers.remove(reqwest::header::AUTHORIZATION);
+        }
+        let mut builder = self.client.request(method, url).headers(headers);
         if let Some(auth) = &self.config.auth {
             builder = builder.basic_auth(&auth.username, Some(&auth.password));
         }
@@ -233,7 +240,7 @@ impl Transport {
 
         for attempt in 0..=retries {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_secs(1u64 << (attempt - 1))).await;
+                tokio::time::sleep(backoff(attempt - 1)).await;
             }
 
             let result = async {
@@ -252,7 +259,7 @@ impl Transport {
                     log::warn!(
                         "{method} {} 第 {} 次失败: {error}",
                         safe_url(url),
-                        attempt + 1
+                        u64::from(attempt) + 1
                     );
                     last = Some(error);
                 }
@@ -260,5 +267,46 @@ impl Transport {
         }
 
         Err(last.unwrap_or_else(|| Error::invalid("重试次数耗尽但没有记录到错误")))
+    }
+}
+
+/// 指数退避 `2^exp` 秒,封顶到 `2^62` 防止位移溢出 panic。
+pub(crate) fn backoff(exp: u32) -> Duration {
+    Duration::from_secs(1u64 << exp.min(62))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_scales_exponentially_and_caps_without_overflow() {
+        assert_eq!(backoff(0), Duration::from_secs(1));
+        assert_eq!(backoff(1), Duration::from_secs(2));
+        assert_eq!(backoff(2), Duration::from_secs(4));
+        assert_eq!(backoff(62), Duration::from_secs(1u64 << 62));
+        assert_eq!(backoff(64), Duration::from_secs(1u64 << 62));
+        assert_eq!(backoff(u32::MAX), Duration::from_secs(1u64 << 62));
+    }
+
+    #[test]
+    fn invalid_proxy_error_does_not_leak_credentials_in_display_or_debug() {
+        let config = HttpConfig {
+            transport: TransportOptions {
+                proxy: Some("data:alice:PROXY_SECRET@bad host?token=TOPSECRET".to_string()),
+                ..TransportOptions::default()
+            },
+            ..HttpConfig::default()
+        };
+        let Err(error) = Transport::new(config) else {
+            panic!("非法代理应当返回 Err");
+        };
+        let rendered = format!("{error} | {error:?}");
+        for leaked in ["alice", "PROXY_SECRET", "TOPSECRET"] {
+            assert!(
+                !rendered.contains(leaked),
+                "代理错误里泄漏了 {leaked}: {rendered}"
+            );
+        }
     }
 }

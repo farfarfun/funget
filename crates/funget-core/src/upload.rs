@@ -2,17 +2,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING};
 use reqwest::{Body, Method};
 use tokio_util::io::ReaderStream;
 
-use crate::client::{Auth, HttpConfig, Transport, TransportOptions};
+use crate::client::{backoff, Auth, HttpConfig, Transport, TransportOptions};
 use crate::error::Result;
 use crate::progress::Progress;
 use crate::runtime;
 use crate::url::safe_url;
 
 const OCTET_STREAM: &str = "application/octet-stream";
+const MAX_UPLOAD_BUFFER: u64 = 64 * 1024 * 1024;
 
 /// 上传参数。
 ///
@@ -167,13 +168,17 @@ async fn run(
                 return Ok(true);
             }
             Err(error) => {
-                log::warn!("第 {} 次上传 {} 失败: {error}", attempt + 1, safe_url(url));
+                log::warn!(
+                    "第 {} 次上传 {} 失败: {error}",
+                    attempt.saturating_add(1),
+                    safe_url(url)
+                );
                 if attempt == attempts {
                     progress.finish();
                     return Ok(false);
                 }
                 // 退避 `2^attempt` 秒:1、2、4……与 Python 完全一致。
-                tokio::time::sleep(Duration::from_secs(1u64 << attempt)).await;
+                tokio::time::sleep(backoff(u32::try_from(attempt).unwrap_or(u32::MAX))).await;
             }
         }
     }
@@ -182,11 +187,24 @@ async fn run(
     Ok(false)
 }
 
-async fn upload_body(path: &Path, chunk_size: usize, progress: &Progress) -> Result<Body> {
+fn stream_buffer_capacity(chunk_size: i64, filesize: u64) -> usize {
+    let bounded = (chunk_size as u64).min(filesize).min(MAX_UPLOAD_BUFFER);
+    usize::try_from(bounded)
+        .unwrap_or(MAX_UPLOAD_BUFFER as usize)
+        .max(1)
+}
+
+async fn upload_body(
+    path: &Path,
+    chunk_size: i64,
+    filesize: u64,
+    progress: &Progress,
+) -> Result<Body> {
     let file = tokio::fs::File::open(path).await?;
     let progress = progress.clone();
+    let capacity = stream_buffer_capacity(chunk_size, filesize);
     // 每读出一块就推进进度条,与 Python 的 `chunks()` 生成器里 `pbar.update` 等价。
-    let stream = ReaderStream::with_capacity(file, chunk_size).map(move |chunk| {
+    let stream = ReaderStream::with_capacity(file, capacity).map(move |chunk| {
         if let Ok(bytes) = &chunk {
             progress.inc(bytes.len() as u64);
         }
@@ -204,12 +222,13 @@ async fn send_put(
     options: &UploadOptions,
 ) -> Result<()> {
     let mut headers = options.headers.clone();
+    headers.remove(TRANSFER_ENCODING);
     headers.insert(CONTENT_LENGTH, HeaderValue::from(filesize));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(OCTET_STREAM));
 
     let response = transport
         .request(Method::PUT, url, &headers)
-        .body(upload_body(path, options.chunk_size as usize, progress).await?)
+        .body(upload_body(path, options.chunk_size, filesize, progress).await?)
         .send()
         .await?;
     check(response)
@@ -226,7 +245,7 @@ async fn send_post(
 ) -> Result<()> {
     // 流式 multipart:带上长度,免得退化成 chunked 传输 —— 不少对象存储网关不收 chunked。
     let part = reqwest::multipart::Part::stream_with_length(
-        upload_body(path, options.chunk_size as usize, progress).await?,
+        upload_body(path, options.chunk_size, filesize, progress).await?,
         filesize,
     )
     .file_name(filename.to_string())
@@ -234,18 +253,26 @@ async fn send_post(
     // 字段名固定是 `file`,文件名取 basename —— Python 测试对这两项都有显式断言。
     let form = reqwest::multipart::Form::new().part("file", part);
 
+    // reqwest 的 `.multipart()` 内部走 `HeaderMap::append`,不先删掉用户传入的帧头会
+    // 发出重复的 Content-Type 并让 hyper 丢弃冲突的 Content-Length 退化成 chunked。
+    let mut headers = options.headers.clone();
+    headers.remove(CONTENT_LENGTH);
+    headers.remove(CONTENT_TYPE);
+    headers.remove(TRANSFER_ENCODING);
+
     let response = transport
-        .request(Method::POST, url, &options.headers)
+        .request(Method::POST, url, &headers)
         .multipart(form)
         .send()
         .await?;
     check(response)
 }
 
-/// 对应 `response.raise_for_status()`:4xx/5xx 都算这次尝试失败,交给外层重试。
+/// 仅 2xx 算上传成功:除了 4xx/5xx,流式 body 无法自动重放的 3xx 重定向也必须视为失败,
+/// 不能在 0 字节落库的情况下静默返回 true。
 fn check(response: reqwest::Response) -> Result<()> {
     let status = response.status();
-    if status.is_client_error() || status.is_server_error() {
+    if !status.is_success() {
         return Err(crate::error::Error::Status {
             status: status.as_u16(),
         });
@@ -326,5 +353,15 @@ mod tests {
         });
         options.progress = false;
         assert_eq!(options.method.to_uppercase(), "PUT");
+    }
+
+    #[test]
+    fn stream_buffer_capacity_clamps_extreme_chunk_sizes() {
+        assert_eq!(stream_buffer_capacity(i64::MAX, 128), 128);
+        assert_eq!(
+            stream_buffer_capacity(i64::MAX, 1u64 << 40),
+            64 * 1024 * 1024
+        );
+        assert_eq!(stream_buffer_capacity(4096, 100_000), 4096);
     }
 }
